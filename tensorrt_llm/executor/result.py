@@ -15,9 +15,8 @@
 """Compatibility shim for ``tensorrt_llm.executor.result``.
 
 The results moved to ``tensorrt_llm.llmapi.engine_client.result``, the postprocessing worker to
-``tensorrt_llm.llmapi.engine_client.postproc_worker``, the log-probability types to
-``tensorrt_llm.executor.logprobs`` and the response wrapper and ``get_metrics_dict`` to
-``tensorrt_llm.executor.utils``.
+``tensorrt_llm.llmapi.engine_client.postproc_worker`` and the log-probability types to
+``tensorrt_llm.executor.logprobs``.
 Each name read here warns once with a ``FutureWarning``; the module is removed in 1.6.0.
 
 DO NOT ADD ANYTHING TO THIS FILE.
@@ -33,8 +32,6 @@ _LAZY_NAMES = {
     "GenerationResultBase": "tensorrt_llm.llmapi.engine_client.result",
     "IterationResult": "tensorrt_llm.llmapi.engine_client.result",
     "PostprocWorker": "tensorrt_llm.llmapi.engine_client.postproc_worker",
-    "ResponseWrapper": "tensorrt_llm.executor.utils",
-    "get_metrics_dict": "tensorrt_llm.executor.utils",
     "LogProbsResult": "tensorrt_llm.executor.logprobs",
     "Logprob": "tensorrt_llm.executor.logprobs",
     "SimpleTokenLogprobs": "tensorrt_llm.executor.logprobs",
