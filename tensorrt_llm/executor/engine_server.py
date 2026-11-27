@@ -35,6 +35,7 @@ from .wire import (
     encode_first_gen_logprobs,
     encode_prefill_usage,
     native,
+    tensor_here,
     tensor_ref,
 )
 
@@ -317,10 +318,13 @@ def _prepare_handoffs(entry: OutputsEntry, result, starts: bool, out: dict) -> N
         out["encoder_export"] = encoder
 
 
-def _prepare_row(entry: OutputsEntry, response: "LlmResponse", starts: bool) -> Optional[dict]:
+def _prepare_row(
+    entry: OutputsEntry, response: "LlmResponse", starts: bool, ref=tensor_ref
+) -> Optional[dict]:
     """What Python computes for one row of ``entry``'s request, or None when there is none.
 
-    That is prompt logprobs on the row that starts a sequence, tensors, and handoffs.
+    That is prompt logprobs on the row that starts a sequence, tensors (``ref`` says each one),
+    and handoffs.
 
     Raises:
         IncompleteContextLogitsError: the prompt logprobs cannot be computed.
@@ -339,17 +343,17 @@ def _prepare_row(entry: OutputsEntry, response: "LlmResponse", starts: bool) -> 
             out["prompt_logprobs"] = _prompt_columns(prompt, entry)
     tensors = {}
     if entry.context_logits and starts and (logits := result.context_logits) is not None:
-        tensors["context_logits"] = tensor_ref(logits)
+        tensors["context_logits"] = ref(logits)
     if entry.tensor_outputs:
         if (logits := result.generation_logits) is not None:
-            tensors["generation_logits"] = tensor_ref(logits)
+            tensors["generation_logits"] = ref(logits)
         groups = []
         for group in _OUTPUT_GROUPS:
             if (outputs := getattr(result, group)) is None:
                 continue
             groups.append(group)
             for name, tensor in outputs.items():
-                tensors[f"{group}/{name}"] = tensor_ref(tensor)
+                tensors[f"{group}/{name}"] = ref(tensor)
         out["groups"] = groups
     if any(ref is None for ref in tensors.values()):
         raise _Unsendable("a tensor of a dtype engine.proto has no name for")
@@ -392,7 +396,9 @@ def drop_refused_response(worker: "BaseWorker", response: "LlmResponse") -> bool
     return True
 
 
-def _prepare(worker: "BaseWorker", responses: list, prepared_client_ids: set[int]) -> list:
+def _prepare(
+    worker: "BaseWorker", responses: list, prepared_client_ids: set[int], ref=tensor_ref
+) -> list:
     """What Python computes for the rows of ``prepared_client_ids``' requests, by response.
 
     See ``_prepare_row``. A response whose prompt logprobs cannot be computed, or that the wire
@@ -419,7 +425,7 @@ def _prepare(worker: "BaseWorker", responses: list, prepared_client_ids: set[int
         starts = (entry.first and client_id not in seen) or entry.kind == children
         seen.add(client_id)
         try:
-            prepared[i] = _prepare_row(entry, response, starts)
+            prepared[i] = _prepare_row(entry, response, starts, ref)
         except IncompleteContextLogitsError as error:
             responses[i] = _refuse_request(worker, response, error)
             continue
@@ -652,8 +658,10 @@ def submit(
     return request_id
 
 
-def _publish(worker: "BaseWorker", responses: list, lanes: int, postprocess: bool) -> tuple:
-    """The rows of ``responses`` as one StepOutput per lane, and its tensor buffers.
+def _publish(
+    worker: "BaseWorker", responses: list, lanes: int, postprocess: bool, ref=tensor_ref
+) -> tuple:
+    """The rows of ``responses`` as one StepOutput per lane, and its tensor buffers (``ref``'s).
 
     Returns (frames, buffers, rest): ``rest`` the responses no RequestEntry waits for. Rank 0
     drops its record of each request whose last row goes out.
@@ -664,7 +672,9 @@ def _publish(worker: "BaseWorker", responses: list, lanes: int, postprocess: boo
     if prepared_client_ids:
         # requests that ended without a row of theirs going out
         prepared_client_ids.intersection_update(worker._results.keys())
-    prepared = _prepare(worker, responses, prepared_client_ids) if prepared_client_ids else None
+    prepared = (
+        _prepare(worker, responses, prepared_client_ids, ref) if prepared_client_ids else None
+    )
     frames, buffers, rest, finals, aborts = native().publish(
         responses, worker._results, lanes, postprocess, FRONTEND_ID_SHIFT, prepared
     )
@@ -717,8 +727,9 @@ def publish(worker: "BaseWorker", responses: list, postprocess: bool) -> list:
 def publish_here(worker: "BaseWorker", responses: list) -> list:
     """The rows of ``responses`` as a ``StepFrame`` for the frontend in rank 0's process.
 
-    Returns that frame, when there are rows, then the ErrorResponses among the rest.
+    Returns that frame, when there are rows, then the ErrorResponses among the rest. The frame
+    stays in this process, and carries the tensors themselves.
     """
-    (data,), (buffers,), rest = _publish(worker, responses, 1, False)
+    (data,), (buffers,), rest = _publish(worker, responses, 1, False, tensor_here)
     frames = [StepFrame(data, buffers)] if data else []
     return frames + _unclaimed(worker, rest)

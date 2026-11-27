@@ -516,6 +516,25 @@ def test_beam_search_returning_fewer_sequences_than_beams_sends_their_logprobs()
         assert all(str(100 + step) in entry for step, entry in enumerate(logprobs)), logprobs
 
 
+def test_rank_0_hands_the_frontend_in_its_process_the_tensors_themselves():
+    # their bytes would be a copy to the host and back, which on a GPU waits for the device
+    worker = fake_rank0(in_frontend_process=True)
+    request = cases.base_request(7, return_generation_logits=True)
+    result = GenerationResult(request)
+    engine_server.submit(worker, proto_wire.encode(request, postprocess=False), raise_errors=True)
+    ((sequence,),) = executor_requests(worker.engine.enqueued)
+    sequence.py_result.append_generation_logits(_logits(1, 0).unsqueeze(1))
+    sequence.add_new_token(5, 0)
+    response = prepare_response(sequence)
+
+    (frame,) = engine_server.publish_here(worker, [response])
+    (tensor,) = frame.buffers
+    assert torch.equal(tensor, response.result.generation_logits)
+    (row,) = proto_wire.decode(frame, {7: result})
+    proto_wire.take_outputs(row.result)
+    assert row.result.generation_logits is tensor
+
+
 def test_a_malformed_step_output_raises():
     # one handle and no offsets or finish column
     frame = wire.StepFrame(b"\x1a\x08" + (7).to_bytes(8, "little"))

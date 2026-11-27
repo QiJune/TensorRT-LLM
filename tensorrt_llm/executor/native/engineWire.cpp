@@ -385,9 +385,10 @@ nb::list listOf(Field const& f)
     return l;
 }
 
-// A TensorRef from Python's (dtype, shape, bytes, device); device None: host memory. Its data goes
+// A TensorRef from Python's (dtype, shape, data, device); device None: host memory. Its data goes
 // inline, or, given buffers, beside the message: appended to buffers, and TensorRef.buffer numbers it
-// where the message is put together (appendRow).
+// where the message is put together (appendRow). Inline data is bytes; data beside the message is
+// bytes too, or, in a frame that stays in rank 0's process, the tensor itself.
 void putTensorRef(nb::handle t, ev1::TensorRef* ref, std::vector<nb::object>* buffers = nullptr)
 {
     ref->set_dtype(static_cast<ev1::DType>(nb::cast<int>(t[0])));
@@ -396,16 +397,16 @@ void putTensorRef(nb::handle t, ev1::TensorRef* ref, std::vector<nb::object>* bu
         ref->add_shape(nb::cast<uint64_t>(s));
     }
     nb::object const data = t[2];
-    if (!PyBytes_Check(data.ptr()))
-    {
-        throw nb::type_error("a tensor's data must be bytes");
-    }
     if (buffers != nullptr)
     {
         buffers->push_back(data);
     }
     else
     {
+        if (!PyBytes_Check(data.ptr()))
+        {
+            throw nb::type_error("a tensor's inline data must be bytes");
+        }
         ref->set_inline_data(PyBytes_AS_STRING(data.ptr()), static_cast<size_t>(PyBytes_GET_SIZE(data.ptr())));
     }
     nb::object const device = t[3];

@@ -155,8 +155,14 @@ def to_tensor(dtype: int, shape: list, data: bytes) -> torch.Tensor:
     return raw.view(torch_dtype).reshape(shape)
 
 
-def device_tensor(dtype: int, shape: list, data: bytes, device: Optional[int]) -> torch.Tensor:
-    """A tensor from engine.proto's TensorRef, on the device it came from."""
+def device_tensor(dtype: int, shape: list, data, device: Optional[int]) -> torch.Tensor:
+    """A tensor from engine.proto's TensorRef, on the device it came from.
+
+    ``data`` is the TensorRef's bytes, or the tensor itself in a frame that stayed in rank 0's
+    process (``tensor_here``).
+    """
+    if isinstance(data, torch.Tensor):
+        return data
     tensor = to_tensor(dtype, shape, data)
     return tensor if device is None else tensor.to(f"cuda:{device}")
 
@@ -173,6 +179,19 @@ def tensor_ref(tensor: torch.Tensor) -> Optional[tuple]:
     device = tensor.device.index if tensor.is_cuda else None
     t = tensor.detach().contiguous().cpu()
     return (dtype, list(t.shape), t.reshape(-1).view(torch.uint8).numpy().tobytes(), device)
+
+
+def tensor_here(tensor: torch.Tensor) -> Optional[tuple]:
+    """``tensor_ref`` for a StepOutput that stays in rank 0's process: the tensor, not its bytes.
+
+    The frontend there gets the tensor as the executor made it, without a copy to the host and
+    back, which on a GPU would wait for the device.
+    """
+    dtype = DTYPES.get(tensor.dtype)
+    if dtype is None:
+        return None
+    device = tensor.device.index if tensor.is_cuda else None
+    return (dtype, list(tensor.shape), tensor, device)
 
 
 def encode_prefill_usage(usage) -> Optional[tuple]:
