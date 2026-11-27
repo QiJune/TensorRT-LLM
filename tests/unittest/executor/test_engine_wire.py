@@ -494,6 +494,28 @@ def test_a_response_the_wire_cannot_say_ends_its_request():
     )
 
 
+def test_beam_search_returning_fewer_sequences_than_beams_sends_their_logprobs():
+    # n=1 of best_of=2: the executor's result holds the first beam, the logprobs both beams
+    steps = 3
+    case = dict(
+        sampling=dict(use_beam_search=True, n=1, best_of=2, logprobs=1),
+        topk=1,
+        beams=2,
+        steps=steps,
+    )
+    views, sent_types, refused = _flow(case, postprocess=False)
+    assert not refused and sent_types == {"StepFrame"}
+    for client_id, view in views[-1].items():
+        assert view["done"] and "error" not in view, (client_id, view.get("error"))
+        output = view["outputs"][0]
+        # _sample gives beam b the token 100 + 10 * b + step
+        assert output["token_ids"] == [100 + step for step in range(steps)]
+        # the first beam's logprobs: each step's holds the token that beam sampled
+        logprobs = output["logprobs"]
+        assert len(logprobs) == steps
+        assert all(str(100 + step) in entry for step, entry in enumerate(logprobs)), logprobs
+
+
 def test_a_malformed_step_output_raises():
     # one handle and no offsets or finish column
     frame = wire.StepFrame(b"\x1a\x08" + (7).to_bytes(8, "little"))

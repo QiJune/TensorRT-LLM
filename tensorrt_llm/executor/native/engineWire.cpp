@@ -2052,6 +2052,13 @@ void decodeRow(Row& row)
     std::istream is(&mb);
     tle::Result res = tle::Serialization::deserializeResult(is);
     size_t const beams = res.outputTokenIds.size();
+    // A beam search that returns fewer sequences than its beam width: the result holds the first
+    // beams, the logprobs every beam. The row says the logprobs of the beams it says.
+    if (row.kind == Kind::kBeams && row.hasLogprobs && row.logprobs.size() > beams)
+    {
+        row.logprobs.resize(beams);
+        row.cum.resize(beams);
+    }
     if (beams == 0 || res.finishReasons.size() != beams || res.isFinal != row.isFinal
         || (row.kind != Kind::kBeams && beams != 1) || (row.hasLogprobs && row.logprobs.size() != beams))
     {
