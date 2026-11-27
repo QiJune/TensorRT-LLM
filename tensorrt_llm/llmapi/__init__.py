@@ -11,6 +11,9 @@ from ..executor.utils import RequestError
 from ..kv_hints import KvHintAction, KvHintsEnvelope, KvHintsInput
 from ..sampling_params import GuidedDecodingParams, SamplingParams
 from ..scheduling_params import SchedulingParams
+# Loaded with the package: code reads tensorrt_llm.llmapi.tokenizer without importing it, as the
+# API stability references do.
+from . import tokenizer  # noqa: F401
 from .async_llm import AsyncLLM
 from .engine_client.result import CompletionOutput
 from .llm import LLM, RequestOutput
