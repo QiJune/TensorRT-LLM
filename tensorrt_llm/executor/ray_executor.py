@@ -14,8 +14,7 @@
 # limitations under the License.
 """Compatibility shim for ``tensorrt_llm.executor.ray_executor``.
 
-Will be removed once all usages are migrated to
-``tensorrt_llm.llmapi.engine_client.ray_executor``.
+Will be removed in 1.6.0; import from ``tensorrt_llm.llmapi.engine_client.ray_executor``.
 
 DO NOT ADD ANYTHING TO THIS FILE.
 """
@@ -26,8 +25,7 @@ from tensorrt_llm.llmapi.engine_client.ray_executor import RayExecutor  # noqa: 
 
 warnings.warn(
     "tensorrt_llm.executor.ray_executor has moved to "
-    "tensorrt_llm.llmapi.engine_client.ray_executor and will be removed in a future "
-    "release.",
+    "tensorrt_llm.llmapi.engine_client.ray_executor and will be removed in 1.6.0.",
     FutureWarning,
     stacklevel=2,
 )

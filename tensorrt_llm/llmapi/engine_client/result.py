@@ -16,8 +16,6 @@ from weakref import WeakMethod
 
 import torch
 
-from tensorrt_llm.llmapi import tracing
-
 from ..._utils import nvtx_range_debug
 from ...bindings import executor as tllm
 from ...disaggregated_params import DisaggregatedParams
@@ -32,6 +30,7 @@ from ...metrics.perf import (FINISH_REASON_LABEL, PerfMetricsCollector,
 from ...metrics.perf_utils import \
     process_req_perf_metrics as _process_req_perf_metrics
 from ...sampling_params import LogprobParams, SamplingParams
+from .. import tracing
 from ..tracer import global_tracer
 from ..utils import AsyncQueue, print_traceback_on_error
 from .postprocessor_hook import PostProcessorHook, apply_post_processor_hook

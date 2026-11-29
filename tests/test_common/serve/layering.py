@@ -16,7 +16,7 @@
 
 The import graph is built with ``ast`` from the repository files, not the
 installed package, and needs no new dependency. Each package a PR creates adds
-its :class:`Contract` to ``tests/unittest/serve/test_layering.py``.
+its :class:`Contract` to the ``test_layering.py`` of the area it belongs to.
 """
 
 import ast

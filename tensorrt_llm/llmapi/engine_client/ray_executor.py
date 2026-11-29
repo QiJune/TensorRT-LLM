@@ -34,11 +34,11 @@ except ImportError:
     from ray.util.placement_group import PlacementGroupSchedulingStrategy
 
 from tensorrt_llm._utils import nvtx_range_debug
-from tensorrt_llm.executor.ray.utils import unwrap_ray_errors
 from tensorrt_llm.logger import logger
 
 from ...executor._load_balance_env import uses_collective_shutdown
 from ...executor.ray.gpu_worker import RayGPUWorker, RayWorkerWrapper
+from ...executor.ray.utils import unwrap_ray_errors
 from ...executor.request import GenerationRequest
 from ...executor.utils import PostprocWorkerConfig, RequestError
 from ..utils import logger_debug

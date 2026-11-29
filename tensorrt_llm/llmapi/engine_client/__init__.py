@@ -17,5 +17,6 @@
 ``GenerationExecutor`` and the proxies that run the engine host in worker processes (over
 MPI queues or RPC), the results they return, the postprocess workers and the user
 post-processing hook. It uses the requests, responses and queues ``tensorrt_llm.executor``
-defines; the engine host does not import it. Import the submodules directly.
+defines; the engine host imports it only where the baseline in
+``tests/unittest/executor/test_layering.py`` lists the import. Import the submodules directly.
 """

@@ -315,12 +315,14 @@ def _check_collective_rpc_guard(
     target_ranks: Optional[Union[int, List[int]]],
     method: str = "",
 ) -> None:
-    """Validate collective_rpc preconditions shared by IPC and RPC proxies.
+    """Validate collective_rpc preconditions for calls that reach rank 0 only.
+
+    The IPC and RPC proxies and the in-process worker check each call with it.
 
     Args:
         model_world_size: Total number of GPU worker processes.
-        unique_reply_rank: Must be ``None`` for this shim.
-        target_ranks: Must be ``None`` for this shim.
+        unique_reply_rank: Must be ``None``; the call reaches rank 0 only.
+        target_ranks: Must be ``None``; the call reaches rank 0 only.
         method: Name of the method being invoked; used to allow selected
             multi-rank-capable methods past the world_size guard.
 

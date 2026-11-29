@@ -15,6 +15,7 @@ from pydantic import (ConfigDict, Field, TypeAdapter, ValidationError,
 
 from .._utils import global_mpi_rank, global_mpi_size
 # yapf: disable
+# The request-id scheme is re-exported for callers outside the repository.
 from ..disaggregated_params import (DISAGG_COUNTER_BITS, DISAGG_NODE_ID_BITS,
                                     DISAGG_PROCESS_ID_BITS,
                                     DISAGG_TIMESTAMP_BITS, MIN_GLOBAL_ID,

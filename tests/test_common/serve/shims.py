@@ -12,14 +12,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Shim identity, FutureWarning and old-path-import checks for moved serve modules.
+"""Shim identity, FutureWarning and old-path-import checks for moved modules.
 
 A module move keeps the old path only when code outside this repository imports
 it. Such a kept shim re-exports the public names (each the same object as at the
 new path), warns once with ``FutureWarning``, and code inside the repository
 must import the new path. These checks hold all three properties; the PR that
-creates a shim adds its :class:`ShimRow` rows to the tables in
-``tests/unittest/serve/test_shim_identity.py``.
+creates a shim adds its :class:`ShimRow` rows to the ``test_shim_identity.py``
+tables of the moved package's tests.
 """
 
 import ast
@@ -77,7 +77,7 @@ def check_identity(rows: Sequence[ShimRow]) -> List[str]:
                 "probably by autoflake or ruff during pre-commit, which drop an import that "
                 f"`__all__` does not list. Restore `from {row.new_module} import {row.name}` in "
                 f"{row.old_module.replace('.', '/')}.py and list the name in `__all__` (a pure "
-                "shim), or restore its row in `_LAZY_NAMES` (`commands/serve.py`)."
+                "shim), or restore its row in the old module's `_LAZY_NAMES`."
             )
             continue
         new_object = getattr(new_module, row.name)
@@ -165,9 +165,9 @@ def check_warnings(rows: Sequence[ShimRow]) -> List[str]:
                     )
                 elif import_messages:
                     problems.append(
-                        f"importing `{module_name}` emitted a FutureWarning; trtllm-serve "
-                        "imports commands/serve.py on every start, so it may warn only when a "
-                        "moved name is read."
+                        f"importing `{module_name}` emitted a FutureWarning; a module with "
+                        "`_LAZY_NAMES` is still imported by code inside the repository, so it "
+                        "may warn only when a moved name is read."
                     )
 
                 for row in module_rows:

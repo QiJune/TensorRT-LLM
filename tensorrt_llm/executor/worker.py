@@ -45,7 +45,8 @@ from .request import (CancellingRequest, GenerationRequest, StartProfileRequest,
                       StopProfileRequest)
 from .rpc_worker_mixin import RpcWorkerMixin
 from .utils import (ErrorResponse, IntraProcessQueue, PostprocWorkerConfig,
-                    RequestError, WorkerCommIpcAddrs)
+                    RequestError, WorkerCommIpcAddrs,
+                    _check_collective_rpc_guard)
 from .worker_process_monitor import capture_worker_process_identity
 
 __all__ = [
@@ -118,8 +119,6 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
         methods coordinate multi-rank execution internally; other methods require
         a single-rank deployment, as with the MPI proxy dispatchers.
         """
-        from .utils import _check_collective_rpc_guard
-
         _check_collective_rpc_guard(self.llm_args.parallel_config.world_size,
                                     unique_reply_rank,
                                     target_ranks,

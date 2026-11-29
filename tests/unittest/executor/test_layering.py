@@ -18,8 +18,8 @@ The engine is ``tensorrt_llm.executor`` (the engine host) and ``tensorrt_llm._to
 is ``tensorrt_llm.serve``, ``tensorrt_llm.llmapi``, ``tensorrt_llm.grpc`` and
 ``tensorrt_llm.commands``. The frontend imports the engine, including the requests, responses and
 queues ``tensorrt_llm.executor`` defines for its clients; the engine does not import the frontend,
-so that the frontend can be replaced as a whole. A contract forbids imports by module prefix; a
-baseline allowance records the imports that existed when the contract was written and only shrinks.
+so that the frontend can be replaced as a whole. A contract forbids imports by module prefix; the
+imports it allows are listed explicitly, and a new one needs an entry that gives its reason.
 """
 
 from pathlib import Path
@@ -118,8 +118,9 @@ CONTRACTS = (
         fix=(
             "The frontend (serve, llmapi, grpc, commands) imports the engine, not the other way "
             "round. Put what both use in the engine (tensorrt_llm.executor) or in a module outside "
-            "the frontend packages. The baseline only shrinks: delete an allowance when its import "
-            "goes away."
+            "the frontend packages. Each allowed import is listed explicitly: a new one needs an "
+            "entry in _ENGINE_USES_FRONTEND with its reason; delete an entry when its import goes "
+            "away."
         ),
     ),
     Contract(

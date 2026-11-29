@@ -284,7 +284,7 @@ def test_disaggregated_params_context_only_from_extra() -> None:
 def test_independent_prefill_handoffs_keep_distinct_transfer_ids(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from tensorrt_llm.llmapi.disagg_utils import MIN_GLOBAL_ID
+    from tensorrt_llm.disaggregated_params import MIN_GLOBAL_ID
 
     nonces = iter((0, (1 << 63) - MIN_GLOBAL_ID - 1))
 

@@ -2789,7 +2789,7 @@ def _launch_disagg_fleet(disagg_cfg, config_file, metadata_server_config_file,
 
     Returns the list of ``Popen`` handles.
     """
-    from tensorrt_llm.llmapi.disagg_utils import disagg_process_id_space
+    from tensorrt_llm.disaggregated_params import disagg_process_id_space
     public_host, public_port = disagg_cfg.hostname, disagg_cfg.port
     base_env = {
         k: v

@@ -10,11 +10,15 @@ import pytest
 import yaml
 
 # isort: off
+from tensorrt_llm.disaggregated_params import (MIN_GLOBAL_ID,
+                                               disagg_process_id_space,
+                                               get_global_disagg_request_id,
+                                               get_local_request_id,
+                                               worker_local_process_id)
 from tensorrt_llm.llmapi.disagg_utils import (
-    MIN_GLOBAL_ID, CtxGenServerConfig, DisaggServerConfig,
-    disagg_process_id_space, extract_ctx_gen_cfgs, extract_router_config,
-    extract_disagg_cfg, get_global_disagg_request_id, get_local_request_id,
-    get_server_configs_dict, parse_disagg_config_file, worker_local_process_id)
+    CtxGenServerConfig, DisaggServerConfig, extract_ctx_gen_cfgs,
+    extract_router_config, extract_disagg_cfg, get_server_configs_dict,
+    parse_disagg_config_file)
 # isort: on
 
 pytestmark = pytest.mark.cpu_only
