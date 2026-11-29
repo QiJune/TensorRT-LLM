@@ -40,8 +40,9 @@ from ...executor._load_balance_env import uses_collective_shutdown
 from ...executor.ray.gpu_worker import RayGPUWorker, RayWorkerWrapper
 from ...executor.ray.utils import unwrap_ray_errors
 from ...executor.request import GenerationRequest
-from ...executor.utils import PostprocWorkerConfig, RequestError
+from ...executor.utils import PostprocWorkerConfig
 from ..utils import logger_debug
+from . import proto_wire
 from .executor import GenerationExecutor
 from .result import GenerationResult
 from .rpc_proxy_mixin import RpcExecutorMixin
@@ -287,12 +288,8 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
         Low-level API to the executor. Return a "future" GenerationResult
         which can be waited. Forwards the request to the workers through RPC.
         """
-        if request.prompt_adapter_request is not None:
-            raise RequestError(
-                "Prompt adapters are not supported by the PyTorch executor.")
         if request.id is None:
             request.set_id(self._get_next_client_id())
-        logprob_params = self._get_logprob_params(request)
 
         # Register the result BEFORE the fire-and-forget send (see
         # RpcExecutorMixin.submit): the response loop drops responses for
@@ -303,13 +300,15 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
             request,
             background_error_handler=self._handle_background_error,
             executor=self,
-            disaggregated_params=request.disaggregated_params,
-            logprob_params=logprob_params)
+            disaggregated_params=request.disaggregated_params)
         self._results[request.id] = result
 
         try:
             with nvtx_range_debug("rpc_submit"):
-                self.rpc_client.submit(request).remote(need_response=False)
+                frame = proto_wire.encode(request, self.postproc_config.enabled)
+                if not proto_wire.refuse(frame, self._results):
+                    self.rpc_client.submit_frame(frame).remote(
+                        need_response=False)
         except Exception:
             self._results.pop(request.id, None)
             raise

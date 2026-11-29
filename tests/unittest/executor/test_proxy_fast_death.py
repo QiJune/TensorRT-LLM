@@ -479,7 +479,6 @@ def test_submit_rechecks_engine_death_after_registration(monkeypatch):
     proxy._results = {}
     proxy._start_dispatch_threads = lambda: None
     proxy._get_next_client_id = lambda: 42
-    proxy._get_logprob_params = lambda request: None
     proxy._handle_background_error = lambda *a, **k: None
 
     fake_result = _FakeResult()

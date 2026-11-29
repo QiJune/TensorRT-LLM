@@ -39,7 +39,6 @@ from tensorrt_llm._startup_errors import (StartupErrorInfo,
                                           wrap_worker_startup_error)
 from tensorrt_llm.logger import logger
 
-from ..._torch.pyexecutor.llm_request import release_undelivered_response
 from ..._utils import customized_gc_thresholds, mpi_rank, nvtx_range_debug
 from ...executor import wire
 from ...executor.ipc import FusedIpcQueue, IpcQueue
@@ -51,25 +50,24 @@ from ...executor.request import (CancellingRequest, GenerationRequest,
 from ...executor.rpc import RPCClient
 from ...executor.rpc.rpc_common import RPCError, get_unique_ipc_addr
 # yapf: disable
-from ...executor.utils import (EngineDeadError, ErrorResponse,
-                               PostprocWorkerConfig, RequestError,
-                               WorkerCommIpcAddrs, _check_collective_rpc_guard,
+from ...executor.utils import (EngineDeadError, PostprocWorkerConfig,
+                               RequestError, WorkerCommIpcAddrs,
+                               _check_collective_rpc_guard,
                                create_mpi_comm_session,
-                               get_spawn_proxy_process_env, is_llm_response,
+                               get_spawn_proxy_process_env,
                                multi_frontend_request_addr,
                                multi_frontend_result_addr, namespace_client_id,
                                print_alive_threads)
-# yapf: enable
 from ...executor.worker import GenerationExecutorWorker, worker_main
 from ...executor.worker_process_monitor import (WorkerProcessIdentity,
                                                 WorkerProcessMonitor)
+# yapf: enable
 from ..llm_args import TorchLlmArgs
-from ..tracer import enable_llm_tracer, get_tracer, global_tracer
-from ..utils import (AsyncQueue, ManagedThread, _SyncQueue, enable_llm_debug,
-                     logger_debug, print_colored)
+from ..tracer import enable_llm_tracer, get_tracer
+from ..utils import (AsyncQueue, ManagedThread, enable_llm_debug, logger_debug,
+                     print_colored)
 from . import proto_wire
 from .executor import GenerationExecutor
-from .postproc_worker import PostprocWorker
 from .prompt_tail import PromptTailPolicy
 from .result import GenerationResult, IterationResult
 
@@ -858,64 +856,32 @@ class GenerationExecutorProxy(GenerationExecutor):
         self._submit_profile_control("stop", StopProfileRequest(),
                                      self._STOP_PROFILE_ACK_TIMEOUT_S)
 
+    def _deliver(self, items) -> None:
+        """Hand rows, postprocess outputs and errors to their results."""
+        try:
+            proto_wire.deliver(items, self._results, instant="IPC.get")
+        except AsyncQueue.EventLoopShutdownError:
+            logger.warning(
+                "proxy.py: EventLoopShutdownError because event loop is not running"
+            )
+
     def dispatch_result_task(self) -> bool:
         # TODO[chunweiy]: convert the dispatch_result_task to async, that should
         # benefit from zmq.asyncio.Context
         if (res := self.result_queue.get()) is None:
             return False  # shutdown the thread
 
-        async_queues = []
-        event_loop = None
-
-        def process_res(res):
-            client_id = res.client_id
-            nonlocal event_loop
-            nonlocal async_queues
-
-            # The result may already be finalized and popped below — e.g. a
-            # `terminate` verdict sent a final Output while the
-            # engine still has in-flight responses (abort is async). Drop such
-            # late responses instead of crashing with a KeyError.
-            result = self._results.get(client_id)
-            if result is None:
-                release_undelivered_response(res)
-                return
-            queue = result.queue
-            if isinstance(queue, _SyncQueue):
-                queue.put_nowait(res)
-                async_queues.append(queue)
-                # all the loops are identical
-                event_loop = event_loop or queue.loop
-            else:
-                queue.put(res)
-
-            # FIXME: Add type annotations and make 'res' type more homogeneous (e.g.
-            #        include PostprocWorker.Output in is_llm_response and unify is_final APIs).
-            if (is_llm_response(res) and res.result.is_final) or isinstance(
-                    res,
-                    ErrorResponse) or (isinstance(res, PostprocWorker.Output)
-                                       and res.is_final):
-                self._results.pop(client_id, None)
-
         res = res if isinstance(res, list) else [res]
-
-        for i in res:
-            global_tracer().log_instant("IPC.get")
-            if i is None:
+        rows = []
+        for item in res:
+            if item is None:
+                self._deliver(rows)
                 return False
-            if isinstance(i, wire.StepFrame):
-                for row in proto_wire.decode(i, self._results):
-                    process_res(row)
+            if isinstance(item, wire.StepFrame):
+                rows.extend(proto_wire.decode(item, self._results))
             else:
-                process_res(i)
-
-        if async_queues:
-            try:
-                _SyncQueue.notify_many(event_loop, async_queues)
-            except AsyncQueue.EventLoopShutdownError:
-                logger.warning(
-                    "proxy.py: EventLoopShutdownError because event loop is not running"
-                )
+                rows.append(item)
+        self._deliver(rows)
 
         return True  # success
 
@@ -1197,11 +1163,13 @@ class GenerationExecutorProxy(GenerationExecutor):
         caller's thread, and ``_request_sender`` batches the bytes; otherwise
         it is put on ``request_queue`` directly. Either way the worker receives
         the request as it is now, and a request that cannot be pickled raises
-        here.
+        here. A request the frontend refuses on sight ends with its error
+        without reaching the worker.
         """
-        if wire.ENABLED and isinstance(request, GenerationRequest):
-            request = proto_wire.encode(request,
-                                        self.postproc_config.enabled) or request
+        if isinstance(request, GenerationRequest):
+            request = proto_wire.encode(request, self.postproc_config.enabled)
+            if proto_wire.refuse(request, self._results):
+                return
         if self._request_sender is None:
             self.request_queue.put(request)
         else:
@@ -1361,14 +1329,12 @@ class GenerationExecutorProxy(GenerationExecutor):
         self._start_dispatch_threads()
 
         request.set_id(self._get_next_client_id())
-        logprob_params = self._get_logprob_params(request)
 
         result = GenerationResult(
             request,
             background_error_handler=self._handle_background_error,
             executor=self,
-            disaggregated_params=request.disaggregated_params,
-            logprob_params=logprob_params)
+            disaggregated_params=request.disaggregated_params)
         self._results[request.id] = result
 
         # Close the submit-vs-death race: _mark_engine_dead() runs on the

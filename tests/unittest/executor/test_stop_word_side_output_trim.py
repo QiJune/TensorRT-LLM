@@ -36,7 +36,7 @@ import pytest
 import torch
 
 from tensorrt_llm.bindings import executor as tllm
-from tensorrt_llm.executor.logprobs import Logprob
+from tensorrt_llm.executor.logprobs import Logprob, LogProbsResult
 from tensorrt_llm.llmapi.engine_client.result import GenerationResultBase
 from tensorrt_llm.sampling_params import SamplingParams
 
@@ -65,6 +65,8 @@ def _handle(
         else None
     )
     response = SimpleNamespace(
+        finish_reasons=[finish_reason],
+        request_perf_metrics=None,
         output_token_ids=[list(generated)],
         cum_log_probs=None,
         log_probs=[[{token: Logprob(logprob=-0.5, rank=1)} for token in generated]],
@@ -73,12 +75,17 @@ def _handle(
         per_pos_accepted=None,
         spec_dec_totals=None,
         time_breakdown_metrics=None,
-        request_perf_metrics=None,
         additional_context_outputs=None,
         additional_generation_outputs=additional_generation_outputs,
     )
     result._done = True
-    result._handle_sequence([finish_reason], response, 0)
+    result._handle_sequence(
+        response,
+        0,
+        None,
+        None,
+        output_token_ids=response.output_token_ids,
+    )
     return result._outputs[0]
 
 
@@ -160,8 +167,6 @@ def test_end_id_finish_is_untouched():
 @pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.parametrize("beam_search", [False, True])
 def test_sampler_logprobs_survive_prompt_response_wrapper(streaming, beam_search):
-    from tensorrt_llm.executor.logprobs import LogProbsResult
-
     params = SamplingParams(n=2 if beam_search else 1, use_beam_search=beam_search, logprobs=1)
     result = GenerationResultBase(id=0, sampling_params=params)
     result._streaming = streaming
@@ -176,6 +181,8 @@ def test_sampler_logprobs_survive_prompt_response_wrapper(streaming, beam_search
     # responses carry only the newly generated tokens and logprobs.
     for step in range(2):
         response = SimpleNamespace(
+            finish_reasons=[tllm.FinishReason.NOT_FINISHED] * len(sequences),
+            request_perf_metrics=None,
             output_token_ids=[
                 tokens[: step + 1] if beam_search else tokens[step : step + 1]
                 for tokens in sequences
@@ -192,14 +199,14 @@ def test_sampler_logprobs_survive_prompt_response_wrapper(streaming, beam_search
             time_breakdown_metrics=None,
             additional_context_outputs=None,
             additional_generation_outputs=None,
-            request_perf_metrics=None,
         )
         for beam in range(len(sequences)):
             result._handle_sequence(
-                [tllm.FinishReason.NOT_FINISHED] * len(sequences),
                 response,
                 beam,
-                logprobs_result=wrapped,
+                wrapped,
+                None,
+                output_token_ids=response.output_token_ids,
             )
 
     for beam, output in enumerate(result._outputs):
@@ -216,6 +223,8 @@ def test_generation_only_response_preserves_sampler_logprobs(first_token_logprob
     returned_tokens = tokens if first_token_logprob_transferred else tokens[1:]
     sampler_logprobs = [{token: Logprob(logprob=-0.5, rank=1)} for token in returned_tokens]
     response = SimpleNamespace(
+        finish_reasons=[tllm.FinishReason.NOT_FINISHED],
+        request_perf_metrics=None,
         output_token_ids=[tokens],
         cum_log_probs=None,
         log_probs=[sampler_logprobs],
@@ -226,10 +235,15 @@ def test_generation_only_response_preserves_sampler_logprobs(first_token_logprob
         time_breakdown_metrics=None,
         additional_context_outputs=None,
         additional_generation_outputs=None,
-        request_perf_metrics=None,
     )
 
-    result._handle_sequence([tllm.FinishReason.NOT_FINISHED], response, 0)
+    result._handle_sequence(
+        response,
+        0,
+        None,
+        None,
+        output_token_ids=response.output_token_ids,
+    )
 
     output = result._outputs[0]
     assert output.token_ids == tokens

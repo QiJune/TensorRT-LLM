@@ -96,8 +96,6 @@ class GuidedDecodingParams:
 
 class LogprobParams(NamedTuple):
     prompt_logprobs: Optional[int] = None
-    # Drop the logits once the logprobs are computed
-    drop_context_logits: bool = False
     # Return prompt logprobs as `list[float]` instead of the default
     # `list[dict[int, Logprob]]`. Only valid when prompt_logprobs == 0.
     prompt_logprobs_simple_format: bool = False

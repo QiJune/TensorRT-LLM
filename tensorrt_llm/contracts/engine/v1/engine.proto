@@ -8,8 +8,7 @@
 //
 // TensorRT-LLM's executor implements the Submit and Steps messages of this contract between its
 // frontends and rank 0: a frontend sends rank 0 a SubmitBatch, and rank 0 sends each frontend one
-// StepOutput per step. A request or row that needs more than these messages carry keeps the
-// executor's own message format.
+// StepOutput per step.
 //
 // Conventions:
 // - handle: a uint64 the frontend assigns; TRT-LLM: client_id.

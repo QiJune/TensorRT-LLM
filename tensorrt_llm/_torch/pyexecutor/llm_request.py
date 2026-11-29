@@ -11,7 +11,8 @@ import numpy as np
 import torch
 
 import tensorrt_llm.bindings
-from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
+from tensorrt_llm._torch.shared_tensor import (SharedTensorContainer,
+                                               release_exported_handles)
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.bindings import executor as tllm_executor
 from tensorrt_llm.executor.logprobs import SimpleTokenLogprobs, TokenLogprobs
@@ -674,7 +675,9 @@ class PyResult:
 
     def release_exports(self) -> None:
         """Consume the handles this result exported; no response will deliver them."""
-        release_exported_handles(self)
+        release_exported_handles(self.mm_embedding_handles,
+                                 self.mrope_position_ids_handle,
+                                 self.mrope_position_deltas_handle)
         self._mm_embeddings = None
         self._mrope_position_ids = None
         self._mrope_position_deltas = None
@@ -825,31 +828,17 @@ class PyResult:
         return self._encoder_output
 
 
-def release_exported_handles(result: "PyResult | LlmResult") -> None:
-    """Consume a result's CUDA IPC handles that no consumer will open.
-
-    The producer cannot free an exported allocation until each of its handles is opened
-    and released, or consumed here.
-    """
-    handles = [
-        *(result.mm_embedding_handles or ()),
-        result.mrope_position_ids_handle,
-        result.mrope_position_deltas_handle,
-    ]
-    for handle in handles:
-        if handle is not None:
-            SharedTensorContainer.release_dict(handle)
-
-
 def release_undelivered_response(response: Any) -> None:
     """Consume the exported handles of a response that no client will receive.
 
-    Takes the executor's responses, also when the worker has wrapped them; error
-    responses and other records carry no ``LlmResult`` and export nothing.
+    Takes the executor's responses; error responses and other records carry no
+    ``LlmResult`` and export nothing.
     """
     result = getattr(response, "result", None)
     if isinstance(result, LlmResult):
-        release_exported_handles(result)
+        release_exported_handles(result.mm_embedding_handles,
+                                 result.mrope_position_ids_handle,
+                                 result.mrope_position_deltas_handle)
 
 
 class LlmResult:
@@ -897,9 +886,10 @@ class LlmResult:
 
     def __setstate__(self, state):
         # Unpickling looks __setstate__ up on every LlmResult it rebuilds (each
-        # response on the RPC / IPC path). Without this definition the lookup
-        # falls into __getattr__ above, which raises AttributeError on the
-        # half-built object after a Python frame and a failed delegation.
+        # response the executor hands a Ray result wait queue). Without this
+        # definition the lookup falls into __getattr__ above, which raises
+        # AttributeError on the half-built object after a Python frame and a
+        # failed delegation.
         self.__dict__.update(state)
 
     def deserialize(self):
@@ -922,17 +912,6 @@ class LlmResponse:
 
     def has_error(self):
         return self.error_msg is not None
-
-    def clear_context_logits(self):
-        """Clear context logits from the response result.
-
-        This is used to drop context logits after prompt_logprobs have been computed
-        when the user didn't explicitly request them.
-        """
-        if self.result and hasattr(self.result, '_py_result'):
-            py_result = self.result._py_result
-            if hasattr(py_result, '_context_logits'):
-                py_result._context_logits = None
 
 
 class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
