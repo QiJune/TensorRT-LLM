@@ -78,7 +78,7 @@ message Limits {
   uint32 max_num_tokens = 2;
   uint32 max_batch_size = 3;
   uint32 max_beam_width = 4;        // TRT-LLM: a request's beam width must equal it
-  uint32 max_draft_len = 5;         // 0 = no speculative decoding
+  uint32 max_draft_len = 5;         // 0: no speculative decoding
   uint32 max_logprobs = 6;
 }
 
@@ -98,11 +98,11 @@ message Parallelism {
   uint32 pp = 2;
   uint32 cp = 3;
   uint32 ep = 4;
-  uint32 attention_dp = 5;          // attention DP ranks; 1 = off
+  uint32 attention_dp = 5;          // attention DP ranks; 1: off
 }
 
 message Features {
-  string guided_decoding_backend = 1;    // empty = no guided decoding
+  string guided_decoding_backend = 1;    // empty: no guided decoding
   repeated string logits_processors = 2; // logits processor plugins registered in the engine
   repeated string additional_outputs = 3;
   bool routed_experts = 4;
@@ -242,8 +242,10 @@ message TokenBias {
 message Stopping {
   optional int32 max_new_tokens = 1;     // unset: up to max_seq_len; less BART's forced prefix; the engine truncates past max_seq_len and refuses 0 or less
   uint32 min_new_tokens = 2;
-  optional int32 end_id = 3;             // unset = no eos; also the token min_new_tokens bans
-  bool ignore_eos = 4;                   // don't stop at end_id, but min_new_tokens still bans end_id
+  optional int32 end_id = 3;             // unset: no eos; also the token min_new_tokens bans
+  // don't stop at end_id, but min_new_tokens still bans end_id. TRT-LLM: rank 0 runs the request
+  // with end_id -1, and the sampler bans the end_id it asked for (original_end_id)
+  bool ignore_eos = 4;
   repeated TokenSeq stop = 5;            // stop_token_ids and stop strings both; serve tokenizes the strings
   repeated TokenSeq bad = 6;
 }
@@ -253,15 +255,17 @@ message TokenSeq {
 }
 
 message OutputOptions {
-  optional uint32 logprobs = 1;          // unset = none; 0 = the chosen token's only; k = and the top-k candidates
+  optional uint32 logprobs = 1;          // unset: none; 0: the chosen token's only; k: and the top-k candidates
   LogprobMode logprobs_mode = 2;
   optional uint32 prompt_logprobs = 3;
   bool context_logits = 4;
   bool generation_logits = 5;
   repeated string additional_outputs = 6;
   bool routed_experts = 7;
-  bool perf_metrics = 8;                 // RequestTiming at the end
-  bool time_breakdown = 9;               // per-step timings at the end
+  bool perf_metrics = 8;                 // RequestTiming (RowExtra.timing) on every row
+  // per-step timings (FinalInfo.breakdown) at the end. TRT-LLM: rank 0 does not read it; a
+  // request's last row has them whenever the engine records them (return_perf_metrics)
+  bool time_breakdown = 9;
   bool decoding_stats = 10;              // decoding_iter, avg_decoded_tokens_per_iter and SpecDecodeStats on every row; without it, once per sequence in FinalInfo
   bool logprobs_values_only = 11;        // with logprobs = 0: the chosen token's logprob without its rank
   bool prompt_logprobs_values_only = 12; // with prompt_logprobs = 0: likewise
@@ -319,7 +323,7 @@ message Scheduling {
   bool attention_dp_strict = 3;          // true: only on attention_dp_rank; TRT-LLM: attention_dp_relax, negated
   repeated AgentHop agent_hierarchy = 4;
   string subagent_affinity_id = 5;
-  fixed64 arrival_time_ns = 6;           // when serve received the request; for metrics only
+  fixed64 arrival_time_ns = 6;           // when serve received the request, for metrics; 0: unknown
 }
 
 message AgentHop {
@@ -344,7 +348,7 @@ message KvRetention {
 
 message TokenRangeRetention {
   uint32 token_start = 1;
-  optional uint32 token_end = 2;         // unset = to the end
+  optional uint32 token_end = 2;         // unset: to the end
   uint32 priority = 3;
   optional uint32 duration_ms = 4;
 }
@@ -490,8 +494,9 @@ message StepOutput {
   fixed64 emit_time_ns = 2;
   uint32 source = 15;                    // OutputSource.id; 0 with one source
 
-  // Hot columns, one entry per row. Every column is fixed width, so on the wire it is one block of
-  // little-endian values that a reader can take as an array without decoding element by element.
+  // Hot columns, one entry per row. Every column but finish is fixed width, so on the wire it is
+  // one block of little-endian values that a reader can take as an array without decoding element
+  // by element; finish is a packed varint, 1 byte per row.
   repeated fixed64 handles = 3;
   repeated fixed32 seq = 4;              // sequence index; the column is omitted when all are 0
   repeated fixed32 offsets = 5;          // rows + 1; row i's tokens are tokens[offsets[i], offsets[i+1])
@@ -526,7 +531,9 @@ enum FinishReason {
 // Logprobs aligned by token. The number of top-k candidates may differ per token; offsets split them
 message TokenLogprobs {
   repeated float logprobs = 1;           // the chosen token's logprob
-  repeated fixed32 ranks = 2;            // the chosen token's rank in the whole vocabulary; 0 = not computed (OutputOptions.logprobs_values_only)
+  // the chosen token's rank in the whole vocabulary; 0: no rank, one the sampler did not give
+  // (OutputOptions.logprobs_values_only, or not computed)
+  repeated fixed32 ranks = 2;
   repeated fixed32 topk_offsets = 3;     // tokens + 1
   repeated sfixed32 topk_ids = 4;
   repeated float topk_logprobs = 5;
@@ -535,7 +542,9 @@ message TokenLogprobs {
 
 message RowExtra {
   uint32 row = 1;                        // its row in the hot columns
-  optional PromptInfo prompt_info = 2;   // the sequence's first row
+  // the sequence's first row. TRT-LLM: with n > 1 sampled sequences, every row, since each
+  // sequence has request-level counters of its own
+  optional PromptInfo prompt_info = 2;
   optional FinalInfo final_info = 3;     // when this sequence ends
   bytes kv_export = 4;                   // a prefill part's last row: what its decode part needs, for serve to pass on (Disagg.kv_import); set when the request goes on in a decode part
   bytes encoder_export = 5;              // an encoder part's last row: what its prefill part needs, for serve to pass on (Disagg.encoder_import)
@@ -563,7 +572,6 @@ message PromptInfo {
 message FinalInfo {
   uint32 cached_tokens = 1;
   optional SpecDecodeStats spec = 2;     // without OutputOptions.decoding_stats, once the sequence has drafted
-  reserved 3;
   optional TimeBreakdown breakdown = 4;  // OutputOptions.time_breakdown
   optional PrefillUsage prefill_usage = 5;  // as in PromptInfo
   uint32 ctx_computed_tokens = 6;
@@ -624,6 +632,9 @@ message Error {
   string message = 2;
 }
 
+// TRT-LLM: a request's error row, a refusal's included, has ERROR_CODE_INTERNAL and says what went
+// wrong in its message; Command replies use ERROR_CODE_UNSUPPORTED, CONFLICT, INVALID_REQUEST and
+// INTERNAL; EngineEvent.fatal and Health.fatal use ERROR_CODE_ENGINE_DEAD
 enum ErrorCode {
   ERROR_CODE_UNSPECIFIED = 0;
   ERROR_CODE_INVALID_REQUEST = 1;
@@ -815,7 +826,6 @@ message EngineEvent {
 message KvEventBatch {
   fixed64 time_ns = 1;
   repeated KvEvent events = 3;           // every attention DP rank's, in order per rank
-  reserved 2;
 }
 
 message KvEvent {
