@@ -30,6 +30,7 @@ from tensorrt_llm._startup_errors import (
     log_startup_error,
     wrap_worker_startup_error,
 )
+from tensorrt_llm.contracts.engine.v1 import engine_pb2 as pb
 from tensorrt_llm.executor import worker as worker_module
 from tensorrt_llm.executor.utils import EngineDeadError
 from tensorrt_llm.executor.worker_process_monitor import WorkerProcessIdentity
@@ -56,6 +57,15 @@ class _FakeResult:
         self.queue = _queue.Queue()
 
 
+def _done_future(error=None) -> _Future:
+    future = _Future()
+    if error is None:
+        future.set_result(None)
+    else:
+        future.set_exception(error)
+    return future
+
+
 def _bare_proxy():
     proxy = GenerationExecutorProxy.__new__(GenerationExecutorProxy)
     proxy._engine_dead = False
@@ -66,6 +76,59 @@ def _bare_proxy():
     # Borrowed-session default; ownership-sensitive tests override it.
     proxy._owns_mpi_session = False
     return proxy
+
+
+class TestPreShutdownCommand:
+    """pre_shutdown asks rank 0 to stop when a worker can still hear it.
+
+    With no MPI futures (RemoteMpiCommSessionClient, trtllm-llmapi-launch: the workers run in
+    another process), or one still running, it sends the engine's shutdown command after the
+    queued cancellations; without it rank 0 never stops its Engine service.
+    """
+
+    @staticmethod
+    def _proxy(mpi_futures) -> GenerationExecutorProxy:
+        proxy = _bare_proxy()
+        proxy.workers_started = True
+        proxy.doing_shutdown = False
+        proxy._worker_process_monitor = Mock()
+        proxy._engine = Mock()
+        proxy.mpi_futures = mpi_futures
+        return proxy
+
+    @pytest.mark.parametrize(
+        "futures",
+        [
+            lambda: [],
+            lambda: [_Future(), _Future()],
+            lambda: [_done_future(RuntimeError("crash")), _Future()],
+        ],
+        ids=["no futures", "all running", "one running"],
+    )
+    def test_sends_the_shutdown_command_after_the_cancellations(self, futures):
+        proxy = self._proxy(futures())
+        proxy.pre_shutdown()
+        proxy._engine.flush.assert_called_once_with(timeout=5.0)
+        proxy._engine.control.assert_called_once_with(timeout=10.0, shutdown=pb.Empty())
+        assert [call[0] for call in proxy._engine.method_calls] == ["flush", "control"]
+
+    def test_all_workers_done_skips_the_command(self):
+        proxy = self._proxy([_done_future(None), _done_future(None)])
+        proxy.pre_shutdown()
+        proxy._engine.control.assert_not_called()
+
+    def test_a_second_call_sends_nothing(self):
+        proxy = self._proxy([])
+        proxy.pre_shutdown()
+        proxy.pre_shutdown()
+        assert proxy._engine.control.call_count == 1
+
+    def test_workers_not_started_is_a_no_op(self):
+        proxy = self._proxy([])
+        proxy.workers_started = False
+        proxy.pre_shutdown()
+        proxy._engine.control.assert_not_called()
+        assert proxy.doing_shutdown is False
 
 
 def test_mark_engine_dead_broadcasts_to_pending_results():
@@ -277,9 +340,9 @@ def test_worker_publishes_identities_before_backend_construction(monkeypatch):
     init_status_queue = _FakeInitStatusQueue()
 
     def make_ipc_queue(*args, name, **kwargs):
-        if name == "worker_init_status_queue":
-            return init_status_queue
-        return _Mock()
+        # the worker's one queue
+        assert name == "worker_init_status_queue"
+        return init_status_queue
 
     fake_comm = _FakeComm()
     monkeypatch.setattr(worker_module, "mpi_comm", lambda: fake_comm)
@@ -287,14 +350,10 @@ def test_worker_publishes_identities_before_backend_construction(monkeypatch):
     monkeypatch.setattr(worker_module, "capture_worker_process_identity", lambda rank: identity)
     monkeypatch.setattr(worker_module, "set_mpi_session_cpp", lambda comm: None)
     monkeypatch.setattr(worker_module, "IpcQueue", make_ipc_queue)
-    monkeypatch.setattr(worker_module, "FusedIpcQueue", lambda *args, **kwargs: _Mock())
 
-    worker_queues = _Mock(
-        frontend_result_queue_addrs=None,
-        request_queue_addr=("request", b"key"),
+    worker_queues = worker_module.WorkerCommIpcAddrs(
+        engine_addr="unix:/nonexistent/engine.sock",
         worker_init_status_queue_addr=("status", b"key"),
-        resource_governor_queue_addr=None,
-        result_queue_addr=("result", b"key"),
     )
     worker_module.worker_main(
         worker_queues=worker_queues,
@@ -346,7 +405,10 @@ def test_non_leader_worker_raises_its_classified_error(monkeypatch):
 
     with pytest.raises(RuntimeError, match="^Executor worker returned error on rank 1: ") as e:
         worker_module.worker_main(
-            worker_queues=_Mock(frontend_result_queue_addrs=None),
+            worker_queues=worker_module.WorkerCommIpcAddrs(
+                engine_addr="unix:/nonexistent/engine.sock",
+                worker_init_status_queue_addr=("status", b"key"),
+            ),
             log_level=worker_module.logger.level,
             worker_cls=_OomWorker,
             ready_signal=GenerationExecutorProxy.READY_SIGNAL,
@@ -582,7 +644,7 @@ def test_proxy_check_remote_worker_death_marks_engine_dead():
 
 # --- Non-blocking teardown on a dead engine ---
 # An abruptly-killed worker world never completes its mpi4py futures and
-# never sends the result-queue shutdown sentinel, so an unbounded shutdown()
+# its Steps stream never ends, so an unbounded shutdown()
 # blocks forever on f.result(), the dispatcher join, and the pool join.
 # These tests pin the bounded-teardown behavior.
 
@@ -595,12 +657,9 @@ def _teardown_proxy(engine_dead):
     proxy._fatal_error = RuntimeError("worker died") if engine_dead else None
     proxy.dispatch_result_thread = None
     proxy.rpc_client = None
-    proxy.request_queue = _Mock()
+    proxy._engine = None
     proxy.worker_init_status_queue = _Mock()
     proxy.result_queue = _Mock()
-    proxy._resource_governor_queue = None
-    # Closed by shutdown() alongside the queues above.
-    proxy.profile_ack_queue = _Mock()
     proxy._owns_mpi_session = True
     proxy.mpi_session = _Mock()
     proxy._handle_background_error = lambda *a, **k: None

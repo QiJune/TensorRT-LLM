@@ -261,13 +261,13 @@ garbage collector in the worker processes, so a full collection over the
 in-flight requests cannot pause a rank. Memory held in reference cycles is then
 not freed until the run ends, so set it identically in every run you compare.
 
-With `TRTLLM_PROXY_BATCH_REQUESTS=1`, the executor proxy pickles each request on
-the submitting thread and a background thread sends each burst to the rank-0
-worker as one message, so the worker receives and authenticates one message per
-burst instead of one per request. The sender thread must take the GIL first, so
-while the submitting thread keeps running Python, as a busy `trtllm-serve` event
-loop does, a lone request can wait up to the interpreter's switch interval (5 ms
-by default) before it is sent.
+The executor proxy encodes each request on the submitting thread. A request
+made while no call to the rank-0 worker's Engine service is in flight goes out
+at once, from that thread; requests made meanwhile queue, and a background
+thread sends each burst that queued up as one call. That thread must take the
+GIL first, so while the submitting thread keeps running Python, as a busy
+`trtllm-serve` event loop does, a queued burst can wait up to the interpreter's
+switch interval (5 ms by default) before it is sent.
 
 #### Benchmarking with LoRA Adapters in PyTorch workflow
 

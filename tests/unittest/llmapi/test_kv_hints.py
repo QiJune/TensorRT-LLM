@@ -6,7 +6,6 @@
 import asyncio
 import json
 import pickle
-import queue
 from contextlib import nullcontext
 from dataclasses import FrozenInstanceError
 from types import SimpleNamespace
@@ -363,12 +362,11 @@ def test_generation_request_pickle_preserves_snapshot() -> None:
     assert clone.kv_hints.envelope().model_dump() == _wire()
 
 
-def test_proxy_batching_preserves_hint_snapshots() -> None:
-    """Batched worker transport preserves hints, fallback and prompt tokens."""
+def test_proxy_frames_preserve_hint_snapshots() -> None:
+    """Submit frames preserve hints, fallback and prompt tokens as submitted."""
     from tensorrt_llm.executor import engine_server
     from tensorrt_llm.executor.utils import PostprocWorkerConfig
-    from tensorrt_llm.executor.worker import _incoming_requests
-    from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy, _RequestSender
+    from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy
 
     hints = _hints()
     request = _request(hints)
@@ -378,27 +376,19 @@ def test_proxy_batching_preserves_hint_snapshots() -> None:
     fallback.set_id(2)
     assert fallback.kv_hints is None
 
-    request_queue = queue.Queue()
-    error_queue = queue.Queue()
-    sender = _RequestSender(request_queue, error_queue)
+    # the frames the proxy hands the engine channel, each encoded when it is submitted
+    sent = []
     proxy = GenerationExecutorProxy.__new__(GenerationExecutorProxy)
-    proxy.workers_started = False
     proxy.postproc_config = PostprocWorkerConfig()
     proxy._results = {}
-    proxy._request_sender = sender
-    try:
-        proxy._send_request(request)
-        proxy._send_request(fallback)
-        hints.actions[0].payload["changed_after_submit"] = True
-    finally:
-        sender.close(timeout=10)
-    assert sender._thread is None
-    assert error_queue.empty()
-    request_queue.put(None)
+    proxy._engine = SimpleNamespace(submit=sent.append)
+    proxy._send_request(request)
+    proxy._send_request(fallback)
+    hints.actions[0].payload["changed_after_submit"] = True
 
     worker = fake_rank0()
-    for frame in _incoming_requests(request_queue):
-        engine_server.submit(worker, frame, raise_errors=True)
+    for frame in sent:
+        engine_server.submit(worker, frame)
     received = worker.engine.enqueued
     assert len(received) == 2
     assert received[0].py_kv_hints.envelope().model_dump() == _wire()

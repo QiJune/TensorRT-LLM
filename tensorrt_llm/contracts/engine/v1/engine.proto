@@ -6,9 +6,10 @@
 // promised across versions; field numbers stay put where possible. A comment's closing "TRT-LLM:"
 // note says how TensorRT-LLM does what the comment describes.
 //
-// TensorRT-LLM's executor implements the Submit and Steps messages of this contract between its
-// frontends and rank 0: a frontend sends rank 0 a SubmitBatch, and rank 0 sends each frontend one
-// StepOutput per step.
+// TensorRT-LLM's LLM API serves this contract between its frontends and rank 0 over gRPC: rank 0
+// serves the Engine service on a Unix socket, and a frontend sends it SubmitFrames and reads one
+// StepFrame per step. A frontend reaches another engine that serves the Engine service the same
+// way: the LLM API attaches to the engine at TLLM_ENGINE_ADDRESS instead of starting rank 0.
 //
 // Conventions:
 // - handle: a uint64 the frontend assigns; TRT-LLM: client_id.
@@ -39,14 +40,18 @@ service Engine {
 
 // ═══════════════════════════ Handshake ═══════════════════════════
 
+// TRT-LLM: rank 0 reads neither field; a frontend's Steps stream selects its rows
 message HelloRequest {
   string build_id = 1;
   uint32 frontend_id = 2;  // receive only the outputs whose handle's high bits equal it
 }
 
+// TRT-LLM: rank 0 leaves ModelInfo's name, architecture, vocab_size, is_encoder_decoder and
+// encoder_only, Limits.max_draft_len and max_logprobs, KvInfo.total_host_blocks and
+// event_hash_algo, Features and output_sources unset
 message EngineInfo {
   string build_id = 1;              // the engine's name and version
-  string engine_id = 2;             // this run of the engine: a restarted engine has a new one; TRT-LLM: OpenEngine discovery's engine_id
+  string engine_id = 2;             // this run of the engine: a restarted engine has a new one; TRT-LLM: OpenEngine discovery's engine_id, else a random one per run
   ModelInfo model = 3;
   Limits limits = 4;
   KvInfo kv = 5;                    // at startup; Command.get_kv_capacity says it as it stands
@@ -168,6 +173,8 @@ message SubmitBatch {
   repeated Request requests = 1;
 }
 
+// TRT-LLM: rank 0 leaves rejected empty. It fails a frame it cannot read with INVALID_ARGUMENT and
+// ends every request it refuses with an error row.
 message SubmitAck {
   repeated Rejected rejected = 1;        // invalid requests caught on the spot; other errors come in StepOutput
 }
@@ -469,10 +476,13 @@ message Ack {}
 
 // The rows one stream carries. A frontend reads its own rows on one stream, or spreads them over
 // several readers by partition; every filter set applies.
+// TRT-LLM: rank 0 sends each frontend's rows, or each postprocess worker's partition, to one
+// stream: frontend_id selects a frontend (unset: frontend 0); with postprocess workers, partitions
+// is their number and frontend_id is unset. A second stream for the same rows gets ALREADY_EXISTS.
 message StepsRequest {
   optional uint32 frontend_id = 1;       // only rows whose handle's high bits equal it; unset: every frontend's rows
   optional uint32 source = 2;            // only this output source's messages; unset: every source's, on this one stream
-  uint32 partitions = 3;                 // above 0: only rows whose handle % partitions equals partition
+  uint32 partitions = 3;                 // above 0: only rows whose handle % partitions equals partition; TRT-LLM: the postprocess workers
   uint32 partition = 4;
 }
 
@@ -698,6 +708,8 @@ enum DType {
 
 // ═══════════════════════════ Commands ═══════════════════════════
 
+// An engine replies ERROR_CODE_UNSUPPORTED to a command it does not serve. TRT-LLM: rank 0 does not
+// serve update_weights, reset_prefix_cache or wait_idle
 message Command {
   oneof cmd {
     GetStats get_stats = 1;
@@ -738,7 +750,7 @@ message CommandReply {
 message Empty {}
 
 message GetStats {
-  uint32 max_iterations = 1;             // take at most this many steps from the buffer; 0: every buffered step
+  uint32 max_iterations = 1;             // take at most this many steps from the buffer; 0: every buffered step; TRT-LLM: ignored, every buffered step
   uint32 timeout_ms = 2;                 // with no step buffered, wait up to this long for one; 0: reply at once
 }
 
@@ -814,6 +826,8 @@ message Health {
 
 message EventsRequest {}
 
+// TRT-LLM: rank 0 sends fatal errors only; its KV events are Command.get_kv_events' and
+// EngineInfo.kv_event_sources'
 message EngineEvent {
   oneof event {
     KvEventBatch kv = 1;

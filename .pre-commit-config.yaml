@@ -1587,6 +1587,18 @@ repos:
         - setuptools==84.0.0
         pass_filenames: false
         files: ^(requirements\.txt|requirements-build-openengine\.txt|scripts/generate_openengine_protos\.py|tensorrt_llm/grpc/openengine/(proto/|_generated/))
+    -   id: engine-contract-bindings-check
+        name: verify generated engine contract bindings are in sync
+        entry: python scripts/generate_engine_protos.py --check
+        language: python
+        # Keep these pins in sync with requirements-build-openengine.txt.
+        additional_dependencies:
+        - grpcio==1.67.1
+        - grpcio-tools==1.67.1
+        - protobuf==5.27.2
+        - setuptools==84.0.0
+        pass_filenames: false
+        files: ^(requirements-build-openengine\.txt|scripts/generate_engine_protos\.py|tensorrt_llm/contracts/engine/v1/engine(\.proto|_pb2\.pyi?)$)
     -   id: test lists format
         name: Check for tabs and multiple spaces in test_lists txt files
         entry: ./scripts/format_test_list.py

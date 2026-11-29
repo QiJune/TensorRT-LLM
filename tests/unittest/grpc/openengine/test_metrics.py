@@ -478,8 +478,11 @@ async def _rpc_shutdown() -> None:
 
     from tensorrt_llm.executor.rpc import RPCCancelled, RPCClient, RPCServer, RPCTimeout
     from tensorrt_llm.executor.rpc.rpc_common import get_unique_ipc_addr
-    from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy
     from tensorrt_llm.llmapi.engine_client.rpc_proxy import GenerationExecutorRpcProxy
+
+    def read_stats(client):
+        # as a caller reads them: a deadline past the worker's own wait
+        return client.fetch_stats_wait_async(timeout=0.1).remote(timeout=1.1)
 
     for mode in (
         "deadline",
@@ -546,7 +549,7 @@ async def _rpc_shutdown() -> None:
                 with pytest.raises(RPCCancelled):
                     await asyncio.wait_for(read, 3)
                 with pytest.raises(RPCCancelled):
-                    GenerationExecutorProxy.get_stats(proxy, timeout=0.1)
+                    read_stats(client)
                 continue
             if mode == "send_stream":
                 stream = client.never_stream().remote_streaming()
@@ -559,15 +562,12 @@ async def _rpc_shutdown() -> None:
                 read = asyncio.wrap_future(
                     client.fetch_stats_wait_async(timeout=0.1).remote_future()
                 )
-            else:
-                proxy_type = (
-                    GenerationExecutorRpcProxy
-                    if mode == "rpc_deadline"
-                    else GenerationExecutorProxy
-                )
+            elif mode == "rpc_deadline":
                 read = asyncio.create_task(
-                    asyncio.to_thread(proxy_type.get_stats, proxy, timeout=0.1)
+                    asyncio.to_thread(GenerationExecutorRpcProxy.get_stats, proxy, timeout=0.1)
                 )
+            else:
+                read = asyncio.create_task(asyncio.to_thread(read_stats, client))
             assert await asyncio.to_thread(entered.wait, 3)
             if mode == "deadline":
                 with pytest.raises(RPCTimeout):

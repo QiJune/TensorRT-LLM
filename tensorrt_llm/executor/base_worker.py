@@ -40,7 +40,6 @@ from ..bindings.BuildInfo import check_cuda_architecture_supported
 # submit and handle_for_worker are a frontend in the engine's process
 from ..llmapi.engine_client import proto_wire
 from ..llmapi.engine_client.executor import GenerationExecutor
-from ..llmapi.engine_client.postproc_worker import PostprocWorker
 from ..llmapi.engine_client.result import GenerationResult
 from ..llmapi.llm_args import BaseLlmArgs, ExecutorMemoryType
 from ..llmapi.utils import _SyncQueue, configure_cpu_affinity, logger_debug
@@ -52,11 +51,12 @@ from .ipc import IpcQueue
 from .request import GenerationRequest, LoRARequest
 from .startup_checks import no_visible_gpu_error
 from .utils import (ErrorResponse, PostprocWorkerConfig, RequestError,
-                    bucket_responses_by_frontend)
+                    bucket_responses_by_frontend, frontend_lane_index)
 from .wire import StepFrame
 
 if TYPE_CHECKING:
     from .._torch.disaggregation.kv_cache_transceiver import KvCacheTransceiver
+    from .engine_service import EngineService
 
 __all__ = [
     "BaseWorker",
@@ -130,11 +130,17 @@ class BaseWorker(GenerationExecutor):
         self.llm_args = llm_args
 
         self.engine = None
+        # The RPC response stream's feed, under RPC or Ray orchestration
         self.result_queue: Optional[IpcQueue] = None
-        self.postproc_queues: Optional[List[IpcQueue]] = None
-        # Multi-frontend serving: one result lane per frontend process,
-        # selected by the frontend id in client_id's top bits.
-        self.frontend_result_queues: Optional[List[IpcQueue]] = None
+        # The postprocess workers' queues: the Engine service's lanes, or
+        # IpcQueues under RPC or Ray orchestration
+        self.postproc_queues: Optional[list] = None
+        # The frontends' lanes of the Engine service, selected by the frontend
+        # id in client_id's top bits
+        self.frontend_result_queues: Optional[list] = None
+        # Rank 0's Engine service, whose lanes are the frontends' or the
+        # postprocess workers' queues above (engine_service.py).
+        self.engine_service: Optional["EngineService"] = None
         self.rank = mpi_rank()
         self.global_rank = global_mpi_rank()
         # mapping: client_id -> rank 0's record of the request (engine_server.RequestEntry)
@@ -286,29 +292,29 @@ class BaseWorker(GenerationExecutor):
         return self.engine.get_latest_kv_cache_events()
 
     def set_result_queue(self, queue):
-        """In multi-gpu mode, result_queue will be set here to communicate between the proxy and the worker 0 process."""
+        """Set the queue that feeds the RPC response stream (RPC or Ray orchestration)."""
         assert self.postproc_queues is None
         assert self.frontend_result_queues is None
         self.result_queue = queue
 
     def set_postproc_queues(self,
-                            queues: list["IpcQueue"],
+                            queues: list,
                             *,
                             coexist_with_result_queue: bool = False) -> None:
-        """ Set the IPC queues for feeding post-processing processes.
+        """Set the queues that feed the postprocess workers.
 
-        coexist_with_result_queue: the classic proxy gives each PostprocWorker
-        its own push lane to the frontend, so a result_queue must not exist
-        there. Under RPC/Ray orchestration the finished PostprocWorker.Output
-        records are collected back INTO the result queue (the single RPC
-        response stream), so both queues legitimately coexist.
+        coexist_with_result_queue: with the Engine service each postprocess
+        worker reads its own lane, so no result_queue exists. Under RPC/Ray
+        orchestration the finished PostprocWorker.Output records are collected
+        back INTO the result queue (the single RPC response stream), so both
+        queues coexist.
         """
         if not coexist_with_result_queue:
             assert self.result_queue is None
         assert self.frontend_result_queues is None
         self.postproc_queues = queues
 
-    def set_frontend_result_queues(self, queues: List["IpcQueue"]):
+    def set_frontend_result_queues(self, queues: list):
         """Multi-frontend serving: one result lane per frontend process."""
         assert self.result_queue is None
         assert self.postproc_queues is None
@@ -317,12 +323,16 @@ class BaseWorker(GenerationExecutor):
     def return_queue(self, client_id: int):
         """Return the queue used to deliver responses for ``client_id``.
 
-        If a centralized result queue is registered (used for communication
-        with the proxy) send the message there. Otherwise, push the result
-        directly in the GenerationResult queue.
+        The RPC response stream's feed under RPC or Ray orchestration; with
+        the Engine service, the lane of the request's postprocess worker or
+        frontend. Otherwise the GenerationResult's own queue.
         """
         if self.result_queue is not None:
             return self.result_queue
+        if (lanes := self.postproc_queues) is not None:
+            return lanes[client_id % len(lanes)]
+        if (lanes := self.frontend_result_queues) is not None:
+            return lanes[frontend_lane_index(client_id, len(lanes))]
         return self._frontend_results[client_id].queue
 
     def abort_request(self, client_id: int) -> None:
@@ -1345,10 +1355,9 @@ class AwaitResponseHelper:
         is no point polling a dead engine.
 
         Scope: single-process worker (the path that backs ``LLM.generate``
-        and the bench async client). The IPC / proxy path tracks pending
-        results on a different side of the boundary and would need a
-        separate poison-pill on ``self.worker.result_queue``; that is left
-        as a follow-up consistent with the PyExecutor-side fix.
+        and the bench async client). With the Engine service the frontends
+        hold their pending results; the service's fatal event tells them, but
+        nothing confirms they got it.
 
         Because of that scope, this method also owns the rank-crash kill's
         delivery gate. The gate may only be set when a client verifiably
@@ -1361,6 +1370,8 @@ class AwaitResponseHelper:
         world-kill costs a traceback, a missed one costs the job.
         """
         error_msg = f"Event loop terminated with error: {error}"
+        if (service := self.worker.engine_service) is not None:
+            service.fatal(error_msg)
         can_reach_client = (
             self._resolve_handler_kind()
             is AwaitResponseHelper.HandlerKind.single_process_worker)
@@ -1431,9 +1442,9 @@ class AwaitResponseHelper:
                 delivered.set()
         elif not can_reach_client:
             logger.error(
-                "Event-loop error broadcast cannot reach the client on the "
-                "IPC/proxy path; leaving the rank-crash hard kill armed so "
-                "peer ranks are not stranded.")
+                "Event-loop error broadcast cannot confirm it reached the "
+                "frontends of the Engine service; leaving the rank-crash hard "
+                "kill armed so peer ranks are not stranded.")
 
         return False
 
@@ -1471,8 +1482,8 @@ class AwaitResponseHelper:
         # Errors take the direct route to the frontends where one exists: under
         # RPC/Ray orchestration the worker holds the result_queue (the RPC
         # response stream feed) beside the postprocess workers' queues. The
-        # classic proxy gives each postprocess worker its own lane to the
-        # frontend instead, so there errors go through them.
+        # Engine service gives each postprocess worker a lane instead, so
+        # there errors go through them, as rows that end their requests.
         if (lanes := self.worker.frontend_result_queues) is not None:
             for frontend_id, sub_batch in enumerate(
                     bucket_responses_by_frontend(errors, len(lanes))):
@@ -1481,7 +1492,10 @@ class AwaitResponseHelper:
         elif self.worker.result_queue is not None:
             self.worker.result_queue.put(errors)
         else:
-            num_workers = self.worker.postproc_config.num_postprocess_workers
+            lanes = self.worker.postproc_queues
+            buckets = [[] for _ in lanes]
             for error in errors:
-                self.worker.postproc_queues[error.client_id % num_workers].put(
-                    PostprocWorker.Input(error))
+                buckets[error.client_id % len(lanes)].append(error)
+            for lane, bucket in zip(lanes, buckets):
+                if bucket:
+                    lane.put(bucket)

@@ -31,7 +31,6 @@ A test that needs more of rank 0 extends these fakes, with a self-test in
 import asyncio
 import queue
 import threading
-from types import SimpleNamespace
 from typing import Optional
 
 from tensorrt_llm._torch.pyexecutor.llm_request import (
@@ -48,6 +47,7 @@ from tensorrt_llm.executor.utils import PostprocWorkerConfig
 from tensorrt_llm.executor.wire import StepFrame
 from tensorrt_llm.llmapi.engine_client import proto_wire
 from tensorrt_llm.llmapi.engine_client.postproc_worker import PostprocWorker
+from tensorrt_llm.mapping import Mapping
 
 __all__ = [
     "FakeEngine",
@@ -102,9 +102,25 @@ class FakeRank0:
     _create_error_response = BaseWorker._create_error_response
     _load_lora_adapter = BaseWorker._load_lora_adapter
     _load_lora_config = BaseWorker._load_lora_config
+    resource_governor_queue = BaseWorker.resource_governor_queue
 
     def start(self) -> None:
         pass
+
+    def get_engine_config(self) -> dict:
+        return self.engine_config
+
+    def fetch_kv_cache_capacity(self) -> dict:
+        return self.kv_cache_capacity
+
+    def fetch_openengine_discovery(self) -> dict:
+        return self.openengine_discovery
+
+    def get_startup_metrics(self) -> dict:
+        return self.startup_metrics
+
+    def get_disaggregated_params(self) -> dict:
+        return self.disaggregated_params
 
     def abort_request(self, client_id: int) -> None:
         self.aborted.append(client_id)
@@ -137,7 +153,7 @@ def fake_rank0(
     worker = FakeRank0()
     worker.rank = 0
     worker.engine = FakeEngine(kv_cache_transceiver=kv_cache_transceiver)
-    worker.mapping = SimpleNamespace(cp_size=1)
+    worker.mapping = Mapping()
     worker.max_seq_len = max_seq_len
     worker.postproc_config = PostprocWorkerConfig(num_postprocess_workers=postprocess_workers)
     worker.enable_postprocess_parallel = postprocess_workers > 0
@@ -146,6 +162,14 @@ def fake_rank0(
     worker.postproc_queues = (
         [Lane() for _ in range(postprocess_workers)] if postprocess_workers else None
     )
+    worker.engine_service = None
+    worker._resource_governor_queue = None
+    # what the executor says of itself (Hello), as a test sets it
+    worker.engine_config = {}
+    worker.kv_cache_capacity = {}
+    worker.openengine_discovery = {}
+    worker.startup_metrics = {}
+    worker.disaggregated_params = {}
     worker._results = {}
     worker._frontend_results = {}
     worker._client_id_to_request_id = {}
@@ -268,6 +292,7 @@ class Rank0:
 def fake_postprocessor(record_creator=PostprocWorker.default_record_creator) -> PostprocWorker:
     """A postprocess worker without its pipes, tokenizer or hook; ``run_postprocessor`` feeds it."""
     worker = object.__new__(PostprocWorker)
+    worker._steps_source = None
     worker._records = {}
     worker._record_creator = record_creator
     worker._tokenizer = None

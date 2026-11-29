@@ -205,6 +205,7 @@ else:
 package_data += [
     'bindings/*.pyi',
     'contracts/**/*.proto',
+    'contracts/**/*.pyi',
     'bindings/**/*.pyi',
     'evaluate/lm_eval_tasks/**/*',
     'schemas/*.json',
@@ -251,8 +252,8 @@ def download_precompiled(workspace: str, version: str) -> str:
 def should_skip_precompiled_package_data(filename: str) -> bool:
     """Return True for source-owned package data kept from local checkout.
 
-    Precompiled wheels own native bits. Source owns configuration/telemetry schemas, the
-    OpenEngine contract and the kernel sources compiled at run time. Skip those wheel files so
+    Precompiled wheels own native bits. Source owns configuration/telemetry schemas, the engine
+    and OpenEngine contracts and the kernel sources compiled at run time. Skip those wheel files so
     Python-only edits layer over old wheels and tracked bindings from the current checkout
     remain authoritative.
     """
@@ -261,6 +262,7 @@ def should_skip_precompiled_package_data(filename: str) -> bool:
         ("tensorrt_llm/schemas/", "tensorrt_llm/usage/schemas/")):
         return filename.endswith(".json")
     return filename.startswith((
+        "tensorrt_llm/contracts/",
         "tensorrt_llm/grpc/openengine/_generated/",
         "tensorrt_llm/grpc/openengine/proto/",
     ))

@@ -14,22 +14,21 @@
 # limitations under the License.
 """CPU-only tests for classic-path multi-frontend serving.
 
-Multi-frontend serving (num_serve_frontends) on the classic IPC
+Multi-frontend serving (num_serve_frontends) on the classic
 executor path. Covers client-id namespacing, worker-side response-lane routing, and the
-attached-frontend proxy lifecycle over real ipc:// sockets.
+attached-frontend proxy lifecycle against an Engine service on a real Unix socket.
 """
 
-import os
-import tempfile
-import time
 from types import SimpleNamespace
 
 import pytest
+from test_common.executor.engine_service import STREAM_TIMEOUT_S, FakeEngineService
 from test_common.executor.fakes import executor_requests, fake_rank0
 
 from tensorrt_llm.executor.utils import (
     FRONTEND_COUNTER_MASK,
     MAX_NUM_FRONTENDS,
+    RequestError,
     bucket_responses_by_frontend,
     frontend_lane_index,
     get_frontend_id,
@@ -79,7 +78,7 @@ def _response(client_id):
 
 
 class TestClassicResponseBucketing:
-    """The classic IPC path routes ErrorResponse batches with bucket_responses_by_frontend."""
+    """Rank 0 routes ErrorResponse batches to the frontends' lanes with bucket_responses_by_frontend."""
 
     def test_buckets_by_namespace(self):
         responses = [
@@ -186,148 +185,108 @@ class TestClassicLaneRouting:
         assert not worker.frontend_result_queues[1].items
 
 
+# The gRPC runtime keeps threads of its own (channel polling, the server's
+# completion queue) beyond a test, so pytest-threadleak would blame them on it.
+@pytest.mark.threadleak(enabled=False)
 class TestClassicFrontendProxyEndToEnd:
-    """GenerationExecutorFrontendProxy against a fake rank0 worker.
+    """GenerationExecutorFrontendProxy against a fake Engine service.
 
-    Real ipc:// sockets: namespaced submit, cancel-on-shutdown, and --
-    critically -- that an attached frontend NEVER emits the None
-    engine-shutdown sentinel.
+    A real gRPC Unix socket: namespaced submit, cancel-on-shutdown, and --
+    critically -- that an attached frontend NEVER sends the engine's
+    shutdown command.
     """
 
     @staticmethod
-    def _make_proxy_and_fake_worker(tmpdir, frontend_id=1, num_frontends=2):
-        import zmq
-
-        from tensorrt_llm.executor.ipc import IpcQueue
+    def _make_proxy(engine, frontend_id=1, num_frontends=2):
         from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorFrontendProxy
 
-        hmac_key = os.urandom(32)
-        request_addr = f"ipc://{os.path.join(tmpdir, 'request.sock')}"
-        result_addrs = [
-            f"ipc://{os.path.join(tmpdir, f'result_{i}.sock')}" for i in range(num_frontends)
-        ]
-        # The fake rank0 worker binds the request ingress (PULL), exactly
-        # like worker_main does in multi-frontend mode.
-        worker_ingress = IpcQueue(
-            (request_addr, hmac_key),
-            is_server=True,
-            socket_type=zmq.PULL,
-            name="fake_worker_request_queue",
-        )
-        proxy = GenerationExecutorFrontendProxy(
+        return GenerationExecutorFrontendProxy(
             {
                 "mode": "classic",
-                "request_addr": request_addr,
-                "result_addrs": result_addrs,
-                "hmac_key": hmac_key.hex(),
+                "engine_addr": engine.address,
+                "num_frontends": num_frontends,
             },
             frontend_id=frontend_id,
         )
-        return proxy, worker_ingress, hmac_key, result_addrs
 
     @staticmethod
-    def _stop_dispatch_thread(proxy, result_addrs, hmac_key):
-        """End the dispatch thread the way the worker does at engine teardown.
+    def _stop_dispatch_thread(proxy, engine):
+        """End the dispatch thread the way rank 0 does when it stops its service.
 
-        The worker fans a per-lane None sentinel to every frontend (see
-        notify_proxy_threads_to_quit). Frontend shutdown deliberately leaves
-        the thread to process teardown, which the threadleak checker would
-        report as a leak.
+        Frontend shutdown deliberately leaves the thread to process teardown,
+        which the threadleak checker would report as a leak.
         """
-        import zmq
-
-        from tensorrt_llm.executor.ipc import FusedIpcQueue
-
-        worker_lane = FusedIpcQueue(
-            (result_addrs[proxy._frontend_id], hmac_key),
-            is_server=False,
-            fuse_message=False,
-            socket_type=zmq.PUSH,
-            name="fake_worker_shutdown_lane",
-        )
-        worker_lane.put(None)
+        engine.end_streams()
         proxy.dispatch_result_thread.join(timeout=10)
         assert not proxy.dispatch_result_thread.is_alive()
 
-    def test_submit_namespaces_and_shutdown_never_sends_sentinel(self):
-        from tensorrt_llm.executor.request import CancellingRequest, GenerationRequest
-        from tensorrt_llm.executor.wire import SubmitFrame
+    def test_submit_namespaces_and_shutdown_never_sends_shutdown(self):
+        from tensorrt_llm.executor.request import GenerationRequest
         from tensorrt_llm.sampling_params import SamplingParams
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            proxy, worker_ingress, hmac_key, result_addrs = self._make_proxy_and_fake_worker(tmpdir)
+        with FakeEngineService() as engine:
+            proxy = self._make_proxy(engine)
 
-            # Attributes read by OpenAIServer at init must exist (a missing
-            # _resource_governor_queue crashed all siblings in the first e2e).
+            # an attribute OpenAIServer reads at init
             assert proxy.resource_governor_queue is None
+            # this frontend reads its own rows, from the stream its dispatch thread opens
+            assert engine.steps_opened.wait(STREAM_TIMEOUT_S)
+            assert engine.steps_requests[0].frontend_id == 1
 
             result = proxy.submit(GenerationRequest([1, 2, 3], SamplingParams()))
             assert get_frontend_id(result.request_id) == 1
-            assert worker_ingress.poll(5)
-            received = worker_ingress.get()
-            assert isinstance(received, SubmitFrame)
-            assert received.client_ids == (result.request_id,)
 
             # Frontend shutdown aborts its in-flight requests (cancel) but
-            # must NOT emit the None engine-shutdown sentinel.
+            # must NOT send the engine's shutdown command.
             proxy.shutdown()
-            assert worker_ingress.poll(5)
-            cancel = worker_ingress.get()
-            assert isinstance(cancel, CancellingRequest)
-            assert cancel.id == result.request_id
-            assert not worker_ingress.poll(1), (
-                "an attached frontend must never send the engine-shutdown sentinel"
+            assert engine.calls == [
+                ("submit", [result.request_id]),
+                ("cancel", [result.request_id]),
+            ]
+            assert not any(command.HasField("shutdown") for command in engine.commands), (
+                "an attached frontend must never send the engine's shutdown command"
             )
-            self._stop_dispatch_thread(proxy, result_addrs, hmac_key)
+            self._stop_dispatch_thread(proxy, engine)
 
     def test_check_health_and_submit_reflect_fatal_error(self):
         from tensorrt_llm.executor.request import GenerationRequest
         from tensorrt_llm.executor.utils import EngineDeadError
         from tensorrt_llm.sampling_params import SamplingParams
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            proxy, _, _, _ = self._make_proxy_and_fake_worker(tmpdir)
+        with FakeEngineService() as engine:
+            proxy = self._make_proxy(engine)
 
-            # Regression: this state lives in GenerationExecutorProxy.__init__,
-            # which an attached frontend deliberately skips, so it must be
-            # initialized explicitly (a missing _engine_dead broke the first
-            # submit(); a missing _worker_process_monitor broke /health).
-            assert proxy.check_health()
-            assert proxy.model_world_size == 1
+            try:
+                # state GenerationExecutorProxy.__init__ sets, which an
+                # attached frontend sets itself: submit() and /health read it
+                assert proxy.check_health()
+                assert proxy.model_world_size == 1
 
-            proxy._set_fatal_error(RuntimeError("rank0 worker died"))
-            assert not proxy.check_health()
-            with pytest.raises(EngineDeadError):
-                proxy.submit(GenerationRequest([1], SamplingParams()))
+                proxy._set_fatal_error(RuntimeError("rank0 worker died"))
+                assert not proxy.check_health()
+                with pytest.raises(EngineDeadError):
+                    proxy.submit(GenerationRequest([1], SamplingParams()))
+            finally:
+                # its one submit was refused before it started a dispatch thread
+                proxy.shutdown()
 
-    def test_dispatch_routes_own_lane_responses(self):
-        import zmq
-
-        from tensorrt_llm.executor.ipc import FusedIpcQueue
+    def test_dispatch_routes_own_lane_rows(self):
         from tensorrt_llm.executor.request import GenerationRequest
-        from tensorrt_llm.executor.utils import ErrorResponse
+        from tensorrt_llm.executor.wire import error_frame
         from tensorrt_llm.sampling_params import SamplingParams
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            proxy, _, hmac_key, result_addrs = self._make_proxy_and_fake_worker(tmpdir)
+        with FakeEngineService() as engine:
+            proxy = self._make_proxy(engine)
             result = proxy.submit(GenerationRequest([1, 2, 3], SamplingParams()))
             client_id = result.request_id
             assert client_id in proxy._results
 
-            # The fake worker pushes an ErrorResponse down this frontend's
-            # result lane; the dispatcher must deliver it and retire the
-            # request.
-            worker_lane = FusedIpcQueue(
-                (result_addrs[1], hmac_key),
-                is_server=False,
-                fuse_message=False,
-                socket_type=zmq.PUSH,
-                name="fake_worker_result_lane",
-            )
-            worker_lane.put(ErrorResponse(client_id, "boom", 1))
-            deadline = time.time() + 5
-            while client_id in proxy._results and time.time() < deadline:
-                time.sleep(0.01)
+            # The engine ends the request with an error row on this frontend's
+            # stream; the dispatcher must deliver it and retire the request.
+            engine.send(1, error_frame([(client_id, "boom")]))
+            with pytest.raises(RequestError, match="boom"):
+                result.result(timeout=STREAM_TIMEOUT_S)
             assert client_id not in proxy._results
 
-            self._stop_dispatch_thread(proxy, result_addrs, hmac_key)
+            self._stop_dispatch_thread(proxy, engine)
+            proxy.shutdown()
