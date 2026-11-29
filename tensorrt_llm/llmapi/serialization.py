@@ -85,8 +85,8 @@ BASE_EXAMPLE_CLASSES = {
     "tensorrt_llm.inputs.multimodal": ["MultimodalInput"],
     "tensorrt_llm.executor.logprobs": ["Logprob", "LogProbsResult"],
     "tensorrt_llm.executor.request": [
-        "CancellingRequest", "GenerationRequest", "LoRARequest", "PostprocArgs",
-        "PostprocParams", "PromptAdapterRequest"
+        "GenerationRequest", "LoRARequest", "PostprocArgs", "PostprocParams",
+        "PromptAdapterRequest"
     ],
     "tensorrt_llm.executor.utils":
     ["ErrorResponse", "PostprocWorkerConfig", "WorkerCommIpcAddrs"],

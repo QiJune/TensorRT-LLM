@@ -197,6 +197,12 @@ def test_a_logits_processor_rides_beside_the_message():
     assert enqueued.inputs.logits_post_processors == [cases.keep_logits]
 
 
+def test_an_error_frame_ends_requests_with_their_errors():
+    rows = proto_wire.decode(wire.error_frame([(5, "boom"), (6, "bad")]), {})
+    assert all(isinstance(row, proto_wire.StepRowError) for row in rows)
+    assert [(row.client_id, row.error_msg) for row in rows] == [(5, "boom"), (6, "bad")]
+
+
 def test_numpy_inputs_ride_beside_the_message():
     request = cases.base_request(9)
     request.multimodal_params = MultimodalParams(multimodal_data={"sizes": np.array([1, 2])})

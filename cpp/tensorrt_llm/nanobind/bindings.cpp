@@ -29,6 +29,7 @@
 #include <torch/extension.h>
 #include <vector>
 
+#include "engineService.h"
 #include "engineWire.h"
 #include "tensorrt_llm/batch_manager/peftCacheManagerConfig.h"
 #include "tensorrt_llm/common/cudaArchitectures.h"
@@ -535,6 +536,8 @@ NB_MODULE(TRTLLM_NB_MODULE, m)
 
     auto mEngineWire = mInternal.def_submodule("engine_wire", "The executor's wire (engine.proto)");
     tensorrt_llm::nanobind::engine_wire::initBindings(mEngineWire);
+    auto mEngineService = mInternal.def_submodule("engine_service", "Rank 0's Engine service (engine.proto over gRPC)");
+    tensorrt_llm::nanobind::engine_service::initBindings(mEngineService);
 
     // NVLS allocators
     nb::class_<tr::IpcNvlsHandle>(m, "IpcNvlsHandle")

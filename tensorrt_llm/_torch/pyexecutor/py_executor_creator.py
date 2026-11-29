@@ -42,7 +42,7 @@ from tensorrt_llm.tokenizer import (TokenizerBase, _llguidance_tokenizer_info,
 from tensorrt_llm.tools.layer_wise_benchmarks import get_calibrator
 
 if TYPE_CHECKING:
-    from tensorrt_llm.executor.ipc import IpcQueue
+    from tensorrt_llm.executor.utils import IntraProcessQueue
 
     from ..models.checkpoints.base_checkpoint_loader import BaseCheckpointLoader
 
@@ -772,7 +772,7 @@ def _create_py_executor_impl(
     checkpoint_dir: Optional[str] = None,
     tokenizer: Optional[TokenizerBase] = None,
     profiling_stage_data: Optional[dict] = None,
-    resource_governor_queue: "Optional[IpcQueue]" = None,
+    resource_governor_queue: "Optional[IntraProcessQueue]" = None,
 ) -> PyExecutor | ScheduledEncoderExecutor:
     """Create and initialize a PyExecutor instance from the given LLM arguments.
 

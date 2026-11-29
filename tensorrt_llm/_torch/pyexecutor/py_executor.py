@@ -1658,8 +1658,7 @@ class PyExecutor:
         self._sleep_wakeup_pending_aborts: Dict[str, str] = {}
         self._sleep_wakeup_pending_abort_lock = threading.Lock()
 
-        # Resource governor queue (IpcQueue in multi-process mode,
-        # IntraProcessQueue in single-process mode) for receiving cache-
+        # Resource governor queue (the worker's IntraProcessQueue) for receiving cache-
         # management requests (e.g. truncation) from ResourceGovernor.
         # The decode loop only enters the collective path when the flag is
         # enabled, so both the queue and the flag must be set before
@@ -3291,16 +3290,6 @@ class PyExecutor:
         if result_wait_queue is not None:
             self._response_channel.register([req_id], result_wait_queue)
         return req_id
-
-    def set_resource_governor_queue(self, queue):
-        """Swap the queue used by ResourceGovernor.
-
-        ``queue`` is an IpcQueue (multi-process / proxy path) or an
-        IntraProcessQueue (single-process / BaseWorker path). The resource
-        governor enablement flag must already have been established during
-        construction before the worker thread starts.
-        """
-        self._resource_governor_queue = queue
 
     def set_gather_responses(self, gather_all_responses):
         self.gather_all_responses = gather_all_responses

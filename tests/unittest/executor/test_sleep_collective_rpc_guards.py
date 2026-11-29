@@ -139,8 +139,11 @@ class TestV1PrefixCacheInvalidation:
         assert executor.reset_prefix_cache.called is should_reset
 
 
-def _make_proxy(cls_name, model_world_size=1, rpc_client=None):
-    """Construct an IPC or RPC proxy shell without triggering ZMQ/MPI init."""
+def _make_proxy(cls_name, model_world_size=1, rpc_client=None, engine=None):
+    """Construct an IPC or RPC proxy shell without triggering ZMQ/MPI init.
+
+    The IPC proxy's channel to the engine is ``engine``.
+    """
     if cls_name == "ipc":
         from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy as Cls
     else:
@@ -148,9 +151,36 @@ def _make_proxy(cls_name, model_world_size=1, rpc_client=None):
     p = object.__new__(Cls)
     if cls_name == "ipc":
         p.workers_started = False
+        p._engine = engine
     p.model_world_size = model_world_size
     p.rpc_client = rpc_client
     return p
+
+
+class _EngineChannel:
+    """The commands a proxy sends the engine, each answered with ``replies[kind]``.
+
+    A reply that is an exception raises; a command without a reply is acknowledged.
+    """
+
+    def __init__(self, **replies):
+        self.replies = replies
+        self.commands = []
+
+    def control(self, timeout=None, **command):
+        ((kind, value),) = command.items()
+        self.commands.append((kind, value))
+        reply = self.replies.get(kind)
+        if isinstance(reply, Exception):
+            raise reply
+        if reply is None:
+            from tensorrt_llm.contracts.engine.v1 import engine_pb2 as pb
+
+            reply = pb.CommandReply(ok=pb.Ack())
+        return reply
+
+    def close(self, timeout=None):
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -1790,6 +1820,7 @@ class TestProxyCollectiveRpcGuards:
 
         All three are in _MULTI_RANK_ALLOWED_METHODS; the guard must not raise,
         and each call must be forwarded with the worker method's real signature.
+        The IPC proxy sends them as engine commands (TestIpcProxyEngineCommands).
         """
         from unittest.mock import MagicMock as _MM
 
@@ -1798,6 +1829,16 @@ class TestProxyCollectiveRpcGuards:
             ("sleep", (["kv_cache"],)),
             ("wakeup", (["kv_cache"],)),
         )
+        if cls == "ipc":
+            engine = _EngineChannel()
+            p = _make_proxy(cls, model_world_size=2, engine=engine)
+            for method_name, args in method_args[1:]:
+                assert p.collective_rpc(method_name, args=args) == [None]
+            assert [(kind, list(value.tags)) for kind, value in engine.commands] == [
+                ("sleep", ["kv_cache"]),
+                ("wakeup", ["kv_cache"]),
+            ]
+            return
         for method_name, args in method_args:
             mock_call = _MM()
             mock_call.remote.return_value = "ok"
@@ -1809,8 +1850,6 @@ class TestProxyCollectiveRpcGuards:
 
             assert result == ["ok"]
             mock_method.assert_called_once_with(*args)
-            if cls == "ipc":
-                p.workers_started = False
             mock_call.remote.assert_called_once_with()
 
     def test_multirank_raises_for_non_allowlisted_method(self, cls):
@@ -1867,7 +1906,58 @@ class TestIpcProxyRpcClientGuard:
         """Raises RuntimeError when rpc_client has not been set."""
         p = _make_proxy("ipc", rpc_client=None)
         with pytest.raises(RuntimeError, match="RPC client is not initialised"):
-            p.collective_rpc("sleep")
+            p.collective_rpc("my_method")
+
+    def test_raises_when_the_engine_is_not_connected(self):
+        """An engine command raises RuntimeError before the engine has started."""
+        p = _make_proxy("ipc", rpc_client=MagicMock())
+        with pytest.raises(RuntimeError, match="before the engine has started"):
+            p.collective_rpc("sleep", args=(["kv_cache"],))
+
+
+class TestIpcProxyEngineCommands:
+    """The IPC proxy runs the runtime-memory methods as engine commands."""
+
+    def test_status_and_report_are_the_engine_replies(self):
+        from tensorrt_llm.contracts.engine.v1 import engine_pb2 as pb
+
+        engine = _EngineChannel(
+            get_memory_status=pb.CommandReply(
+                memory_status=pb.MemoryStatus(state="parked", parked_tags=["kv_cache"])
+            ),
+            get_memory_report=pb.CommandReply(
+                memory_report=pb.MemoryReport(reports=["rank 0: weights 1 GiB"])
+            ),
+        )
+        p = _make_proxy("ipc", engine=engine)
+        assert p.collective_rpc("get_memory_status") == [
+            {"state": "parked", "parked_tags": ["kv_cache"]}
+        ]
+        assert p.collective_rpc("get_memory_report") == [["rank 0: weights 1 GiB"]]
+        (future,) = p.collective_rpc("get_memory_report", non_block=True)
+        assert future.result(timeout=5) == ["rank 0: weights 1 GiB"]
+
+    @pytest.mark.parametrize(
+        "code, raised",
+        [
+            ("ERROR_CODE_INVALID_REQUEST", ValueError),
+            ("ERROR_CODE_CONFLICT", RuntimeError),
+            ("ERROR_CODE_INTERNAL", RuntimeError),
+        ],
+    )
+    def test_an_engine_error_raises_as_the_worker_method_did(self, code, raised):
+        from tensorrt_llm.contracts.engine.v1 import engine_pb2 as pb
+        from tensorrt_llm.llmapi.engine_client.engine_channel import EngineCommandError
+
+        message = "Cannot release runtime memory while state is 'waking'."
+        engine = _EngineChannel(
+            sleep=EngineCommandError(pb.Error(code=getattr(pb, code), message=message))
+        )
+        p = _make_proxy("ipc", engine=engine)
+        with pytest.raises(raised) as error:
+            p.collective_rpc("sleep", args=(["kv_cache"],))
+        # the message is the worker's: serve tells a conflict by it
+        assert str(error.value) == message
 
 
 class TestWorkerCollectiveRpc:

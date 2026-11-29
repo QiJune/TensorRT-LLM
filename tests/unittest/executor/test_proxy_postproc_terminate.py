@@ -75,14 +75,14 @@ def test_final_response_is_delivered_and_popped():
     (sequence,) = rank0.submit(request)
     sequence.add_new_token(5, 0)
     sequence.finish_by(FinishReason.LENGTH, 0)
-    # the request's last row, in the StepFrame rank 0 sends the proxy
+    # the request's last row, in the StepFrame rank 0 sends the proxy on its Steps stream
     (message,) = rank0.send(sequence)
 
     proxy = _make_proxy()
     queue = _RecordingQueue()
     # decoding reads what the request asked for from its result
     proxy._results = {7: SimpleNamespace(queue=queue, sampling_params=request.sampling_params)}
-    proxy.result_queue = _FakeResultQueue([message])
+    proxy._steps_frames = iter(message)
 
     assert proxy.dispatch_result_task() is True
     (row,) = queue.delivered

@@ -490,10 +490,13 @@ class BaseLLM:
             load_post_processor_hook(_post_processor_path)
             if _post_processor_path else None)
 
-        # Attached serving frontends connect to an already-running worker:
-        # they must not spawn an MPI session (see GenerationExecutor.create).
-        self._is_attached_frontend = os.getenv(
-            "TLLM_EXECUTOR_ATTACH_INFO") is not None
+        # Attached frontends connect to an engine that is already running: an
+        # attached serving frontend to the launcher's worker, or a frontend to
+        # the engine at TLLM_ENGINE_ADDRESS. They must not spawn an MPI session
+        # (see GenerationExecutor.create).
+        self._is_attached_frontend = (os.getenv("TLLM_EXECUTOR_ATTACH_INFO")
+                                      is not None
+                                      or bool(os.getenv("TLLM_ENGINE_ADDRESS")))
         if self.args.parallel_config.is_multi_gpu and not self._is_attached_frontend:
             if os.getenv("RAY_LOCAL_WORLD_SIZE") is None:
                 # An LLM that creates its own MPI pool spawns every rank on this

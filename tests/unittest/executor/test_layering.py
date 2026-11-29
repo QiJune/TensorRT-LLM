@@ -81,7 +81,6 @@ _ENGINE_USES_FRONTEND = frozenset(
             "tensorrt_llm.llmapi.thinking_budget",
             "ThinkingBudgetLogitsProcessor",
         ),
-        ("tensorrt_llm.executor.base_worker", f"{_CLIENT}.postproc_worker", "PostprocWorker"),
         ("tensorrt_llm.executor.base_worker", f"{_CLIENT}.result", "GenerationResult"),
         ("tensorrt_llm.executor.base_worker", _CLIENT, "proto_wire"),
         ("tensorrt_llm.executor.ray.gpu_worker", _CLIENT, "proto_wire"),

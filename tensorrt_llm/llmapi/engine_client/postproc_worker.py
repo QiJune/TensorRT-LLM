@@ -6,12 +6,15 @@ from dataclasses import dataclass
 from typing import (TYPE_CHECKING, Any, Callable, Dict, List, NamedTuple,
                     Optional)
 
+import grpc
 import zmq
 
 from ..._utils import nvtx_range_debug
+from ...contracts.engine.v1 import engine_pb2 as pb
 from ...executor import wire
 from ...executor.ipc import ZeroMqQueue
-from ...executor.utils import ErrorResponse, bucket_responses_by_frontend
+from ...executor.utils import (ErrorResponse, StepsSource,
+                               bucket_responses_by_frontend)
 from ...logger import logger
 from ...tokenizer import TransformersTokenizer, load_hf_tokenizer
 from ..utils import print_traceback_on_error
@@ -56,7 +59,7 @@ class PostprocWorker:
 
     def __init__(
         self,
-        pull_pipe_addr: tuple[str, Optional[bytes]],
+        feed_in: "StepsSource | tuple[str, Optional[bytes]]",
         push_pipe_addrs: List[tuple[str, Optional[bytes]]],
         tokenizer_dir: str,
         record_creator: Callable[
@@ -65,7 +68,9 @@ class PostprocWorker:
     ):
         '''
         Args:
-            pull_pipe_addr (tuple[str, Optional[bytes]]): The address and HMAC key of the input IPC.
+            feed_in: Where the worker's rows come from: a Steps stream of
+                rank 0's Engine service, or the address and HMAC key of an
+                IPC queue that rank 0 puts them on.
             push_pipe_addrs: The addresses and HMAC keys of the output IPC
                 lanes, one per frontend (a single-element list in
                 single-frontend mode).
@@ -77,10 +82,15 @@ class PostprocWorker:
 
         self._records: Dict[int, GenerationResult] = {}
         self._record_creator = record_creator
-        self._pull_pipe = ZeroMqQueue(address=pull_pipe_addr,
-                                      is_async=True,
-                                      is_server=False,
-                                      name="postprocess_pull_pipe")
+        self._steps_source = None
+        self._pull_pipe = None
+        if isinstance(feed_in, StepsSource):
+            self._steps_source = feed_in
+        else:
+            self._pull_pipe = ZeroMqQueue(address=feed_in,
+                                          is_async=True,
+                                          is_server=False,
+                                          name="postprocess_pull_pipe")
         self._push_pipes = [
             ZeroMqQueue(address=addr,
                         is_async=True,
@@ -272,6 +282,15 @@ class PostprocWorker:
                     ))
                 self._records.pop(client_id, None)
 
+        if self._steps_source is not None:
+            async for frame in self._steps():
+                batch = []
+                for row_input in self._step_inputs(frame):
+                    await handle_single_input(row_input, batch)
+                yield batch
+            yield None
+            return
+
         while not self._to_stop.is_set():
             batch = []
             inputs: Optional[List[PostprocWorker.Input]
@@ -294,6 +313,26 @@ class PostprocWorker:
 
             yield batch
 
+    async def _steps(self):
+        """The frames of this worker's Steps stream, until rank 0 stops its service."""
+        source = self._steps_source
+        async with grpc.aio.insecure_channel(
+                source.address, options=wire.GRPC_CHANNEL_OPTIONS) as channel:
+            # its frames as bytes
+            steps = channel.unary_stream(
+                wire.engine_method("Steps"),
+                request_serializer=pb.StepsRequest.SerializeToString)
+            call = steps(pb.StepsRequest(partitions=source.partitions,
+                                         partition=source.partition),
+                         wait_for_ready=True)
+            try:
+                async for data in call:
+                    yield wire.decode_step_frame(data)
+            except grpc.aio.AioRpcError as e:
+                # rank 0 stopped its service without ending the stream
+                logger.debug(f"postprocess worker {source.partition}: its "
+                             f"stream ended with {e.code()}")
+
     def start(self):
         ''' Start the workflow in the current thread. '''
 
@@ -308,13 +347,13 @@ class PostprocWorker:
 
 
 @print_traceback_on_error
-def postproc_worker_main(feedin_ipc_addr: tuple[str, Optional[bytes]],
+def postproc_worker_main(feed_in: "StepsSource | tuple[str, Optional[bytes]]",
                          feedout_ipc_addrs: List[tuple[str, Optional[bytes]]],
                          tokenizer_dir: str,
                          record_creator: Callable,
                          post_processor_hook: Optional[str] = None):
     # Pass the hook import path; PostprocWorker builds it once.
-    worker = PostprocWorker(feedin_ipc_addr,
+    worker = PostprocWorker(feed_in,
                             feedout_ipc_addrs,
                             tokenizer_dir=tokenizer_dir,
                             record_creator=record_creator,

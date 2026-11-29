@@ -128,21 +128,14 @@ def _exporting_frame() -> tuple[StepFrame, set[Path]]:
     return frame, files
 
 
-class _ResultQueue:
-    def __init__(self, item):
-        self._item = item
-
-    def get(self):
-        return self._item
-
-
 def _drop_late_at_proxy(frame):
     # Without __init__, which spawns workers; the attributes keep teardown a no-op.
     proxy = object.__new__(GenerationExecutorProxy)
     proxy.workers_started = False
     proxy._multi_frontend_ipc_dir = None
     proxy._results = {}
-    proxy.result_queue = _ResultQueue([frame])
+    # the frame comes on the proxy's Steps stream
+    proxy._steps_frames = iter([frame])
     assert proxy.dispatch_result_task()
 
 

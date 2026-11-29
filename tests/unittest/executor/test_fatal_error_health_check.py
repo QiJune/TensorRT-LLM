@@ -178,10 +178,6 @@ class ConcreteProxyExecutor(ConcreteExecutor):
         self.mpi_futures: list = []
         self._pre_shutdown_called: bool = False
         self._shutdown_event = threading.Event()
-        # Track sentinel sends so the pre_shutdown sentinel test can
-        # observe whether ``request_queue.put_noblock(None, ...)`` would
-        # have been called by the real proxy.
-        self.request_queue = Mock()
         self.workers_started: bool = True
         self._abort_all_requests_called: bool = False
         self._worker_process_monitor = WorkerProcessMonitor()
@@ -256,14 +252,9 @@ class ConcreteProxyExecutor(ConcreteExecutor):
             self._shutdown_event.wait(timeout=0.5)
 
     def pre_shutdown(self):
-        """Mirror production GenerationExecutorProxy.pre_shutdown.
+        """What the health tests observe of GenerationExecutorProxy.pre_shutdown.
 
-        Sentinel-send logic must match production exactly so the
-        ``TestPreShutdownSentinel`` regression suite catches a future
-        revert.  See PR #12718 investigation -- the bug was a one-character
-        change from ``all`` to ``any`` here, which silently dropped the
-        sentinel for the empty-``mpi_futures`` case used by
-        ``RemoteMpiCommSessionClient`` / ``trtllm-llmapi-launch``.
+        test_proxy_fast_death.py tests the production method itself.
         """
         if not self.workers_started:
             return
@@ -274,8 +265,6 @@ class ConcreteProxyExecutor(ConcreteExecutor):
         self._pre_shutdown_called = True
         self._shutdown_event.set()
         self._abort_all_requests_called = True
-        if not self.mpi_futures or any(not f.done() for f in self.mpi_futures):
-            self.request_queue.put_noblock(None, retry=4)
 
 
 # ===========================================================================
@@ -695,70 +684,6 @@ class TestProxyCheckHealth:
             if process.poll() is None:
                 process.kill()
                 process.wait(timeout=5)
-
-
-# ---------------------------------------------------------------------------
-# pre_shutdown sentinel send (regression: PR #12718)
-# ---------------------------------------------------------------------------
-class TestPreShutdownSentinel:
-    """Verify pre_shutdown puts a None sentinel on request_queue when needed.
-
-    Regression: switching the gate from ``all(not f.done() ...)`` to bare
-    ``any(...)`` silently dropped the sentinel when ``mpi_futures`` is
-    empty (the ``RemoteMpiCommSessionClient`` / ``trtllm-llmapi-launch``
-    case).  Without the sentinel, workers never receive the quit signal,
-    never put None on ``result_queue``, and the proxy's
-    ``dispatch_result_thread`` blocks indefinitely on
-    ``result_queue.get()`` -- causing a 2400 s test timeout.
-    """
-
-    @pytest.fixture
-    def executor(self):
-        return ConcreteProxyExecutor()
-
-    def test_empty_mpi_futures_sends_sentinel(self, executor):
-        """Empty ``mpi_futures`` must still trigger the sentinel send.
-
-        This is the case used by ``RemoteMpiCommSessionClient.submit()``
-        which returns ``[]`` because workers run in a separate
-        ``mgmn_leader_node`` process.
-        """
-        executor.mpi_futures = []
-        executor.pre_shutdown()
-        executor.request_queue.put_noblock.assert_called_once_with(None, retry=4)
-
-    def test_all_workers_alive_sends_sentinel(self, executor):
-        """At least one alive future means workers need to be told to quit."""
-        executor.mpi_futures = [Future(), Future()]
-        executor.pre_shutdown()
-        executor.request_queue.put_noblock.assert_called_once_with(None, retry=4)
-
-    def test_all_workers_done_skips_sentinel(self, executor):
-        """All futures already done means there is no one to notify."""
-        executor.mpi_futures = [_done_future(None), _done_future(None)]
-        executor.pre_shutdown()
-        executor.request_queue.put_noblock.assert_not_called()
-
-    def test_partial_crash_sends_sentinel(self, executor):
-        """One worker dead, one alive: surviving worker still needs the sentinel."""
-        executor.mpi_futures = [_done_future(RuntimeError("crash")), Future()]
-        executor.pre_shutdown()
-        executor.request_queue.put_noblock.assert_called_once_with(None, retry=4)
-
-    def test_double_call_is_idempotent(self, executor):
-        """Calling pre_shutdown twice must not double-send the sentinel."""
-        executor.mpi_futures = []
-        executor.pre_shutdown()
-        executor.pre_shutdown()
-        assert executor.request_queue.put_noblock.call_count == 1
-
-    def test_workers_not_started_is_noop(self, executor):
-        """If workers were never started, do not send the sentinel."""
-        executor.workers_started = False
-        executor.mpi_futures = []
-        executor.pre_shutdown()
-        executor.request_queue.put_noblock.assert_not_called()
-        assert executor.doing_shutdown is False
 
 
 # ---------------------------------------------------------------------------

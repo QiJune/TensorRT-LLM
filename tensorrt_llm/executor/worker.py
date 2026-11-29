@@ -15,14 +15,13 @@
 
 import gc
 import os
-import pickle  # nosec B403
 import sys
 import threading
 import time
 import traceback
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
-from typing import List, Optional
+from typing import Optional
 
 import zmq
 
@@ -36,16 +35,16 @@ from ..llmapi.llm_args import BaseLlmArgs, TorchLlmArgs
 from ..llmapi.tracer import VizTracer, set_global_tracer
 from ..llmapi.utils import ManagedThread, logger_debug, print_traceback_on_error
 from ..tokenizer import TokenizerBase
-from . import engine_server, wire
 from ._load_balance_env import (LAUNCH_QUEUES_ENV, configure_moe_launch_queues,
                                 uses_collective_shutdown)
 from .base_worker import BaseWorker, _init_hf_modules
-from .ipc import FusedIpcQueue, IpcQueue
+from .engine_service import EngineService
+from .ipc import IpcQueue
 from .mpi_session import set_mpi_session_cpp
-from .request import CancellingRequest, StartProfileRequest, StopProfileRequest
 from .rpc_worker_mixin import RpcWorkerMixin
 from .utils import (IntraProcessQueue, PostprocWorkerConfig, RequestError,
-                    WorkerCommIpcAddrs, _check_collective_rpc_guard)
+                    StepsSource, WorkerCommIpcAddrs,
+                    _check_collective_rpc_guard)
 from .worker_process_monitor import capture_worker_process_identity
 
 __all__ = [
@@ -61,6 +60,10 @@ _MODELING_UTILS_MODULE = "tensorrt_llm._torch.models.modeling_utils"
 # real module path -- a mismatch silently degrades the release to a no-op.
 _MEGA_MOE_DEEPGEMM_MODULE = (
     "tensorrt_llm._torch.moe.fused_moe.mega_moe.mega_moe_deepgemm")
+
+# How long the Engine service's streams get to send what was already published
+# when it stops.
+_SERVICE_STOP_GRACE_S = 2.0
 
 
 class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
@@ -90,8 +93,8 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
 
         self.setup_engine()
 
-        # Setup RPC server for stats (skip init_rpc_worker to keep IPC response queue)
-        # Only set up if rpc_addr is provided (for stats RPC support)
+        # The RPC server for collective_rpc's methods that are not engine commands
+        # (init_rpc_worker would also set an RPC response queue)
         if rpc_addr is not None:
             assert hmac_key, "hmac_key is required when rpc_addr is set"
             self.rpc_addr = rpc_addr
@@ -147,7 +150,7 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
         return self._await_response_helper()
 
     def start(self):
-        # Stats and KV events are now fetched on-demand via RPC,
+        # Stats and KV events are fetched on demand (engine commands, or RPC),
         # so we only need to start the response thread
         self.start_thread(self.await_response_thread)
 
@@ -367,21 +370,6 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
                 self.engine.wait_shutdown()
 
 
-def _incoming_requests(request_queue: IpcQueue):
-    """Yield the proxy's requests until its shutdown sentinel arrives.
-
-    With TRTLLM_PROXY_BATCH_REQUESTS=1 the proxy sends a burst of requests as
-    one list of pickled requests. ``request_queue.get()`` has already
-    authenticated that message, and with it every payload inside.
-    """
-    while (msg := request_queue.get()) is not None:
-        if isinstance(msg, list):
-            for payload in msg:
-                yield pickle.loads(payload)  # nosec B301
-        else:
-            yield msg
-
-
 @print_traceback_on_error
 def worker_main(
     worker_queues: WorkerCommIpcAddrs,
@@ -438,17 +426,9 @@ def worker_main(
 
     logger_debug(f"Worker {mpi_rank()} entering worker_main...\n", "green")
 
-    result_queue: Optional[IpcQueue] = None
-    result_queues: Optional[List[IpcQueue]] = None
-    resource_governor_queue: Optional[IpcQueue] = None
-
     postproc_worker_config = postproc_worker_config or PostprocWorkerConfig()
 
     is_leader: bool = mpi_rank() == 0
-    # Multi-frontend serving: the worker binds the request ingress (PULL)
-    # and pushes responses to per-frontend result lanes.
-    multi_frontend_addrs = worker_queues.frontend_result_queue_addrs
-    frontend_result_queues: Optional[List[FusedIpcQueue]] = None
     if tracer_init_kwargs is not None and is_leader:
         tracer = VizTracer(**tracer_init_kwargs)
         tracer.register_exit()
@@ -473,100 +453,28 @@ def worker_main(
         # Only set the log level for the leader process, the other processes will
         # inherit the log level from "TLLM_LOG_LEVEL" environment variable
         logger.set_level(log_level)
-        request_queue = IpcQueue(worker_queues.request_queue_addr,
-                                 is_server=multi_frontend_addrs is not None,
-                                 socket_type=zmq.PULL if multi_frontend_addrs
-                                 is not None else zmq.PAIR,
-                                 name="worker_request_queue")
         worker_init_status_queue = IpcQueue(
             worker_queues.worker_init_status_queue_addr,
             is_server=False,
             socket_type=zmq.DEALER,
             name="worker_init_status_queue")
-        resource_governor_queue = IpcQueue(
-            worker_queues.resource_governor_queue_addr,
-            is_server=False,
-            name="worker_resource_governor_queue"
-        ) if worker_queues.resource_governor_queue_addr else None
-        # Synchronous ack channel back to the proxy for control requests
-        # (start_profile / stop_profile). Connected on first use rather
-        # than at startup: the proxy only binds its end when profiling is
-        # actually requested, and it passes the address on the request,
-        # so a deployment that never profiles never creates this socket.
-        profile_ack_queue = None
-
-        def send_profile_ack(kind: str, err, req) -> None:
-            nonlocal profile_ack_queue
-            addr = getattr(req, "ack_addr", None)
-            if addr is None:
-                return
-            if profile_ack_queue is None:
-                profile_ack_queue = IpcQueue(addr,
-                                             is_server=False,
-                                             name="worker_profile_ack_queue")
-            profile_ack_queue.put((kind, err))
-
-        if postproc_worker_config.enabled:
-            # IPC queues for sending inputs to the postprocess parallel
-            # processes, each one is a PAIR zmq socket
-            result_queues = [
-                FusedIpcQueue(is_server=True,
-                              fuse_message=False,
-                              name=f"postprocess_{i}_feedin_queue")
-                for i in range(postproc_worker_config.num_postprocess_workers)
-            ]
-        elif multi_frontend_addrs is not None:
-            # One PUSH lane per frontend (see engine_server.publish).
-            frontend_result_queues = [
-                FusedIpcQueue(addr,
-                              is_server=False,
-                              fuse_message=False,
-                              socket_type=zmq.PUSH,
-                              name=f"worker_result_queue_{i}")
-                for i, addr in enumerate(multi_frontend_addrs)
-            ]
-        else:
-            # IPC queue for sending results back to the proxy, and let the
-            # Proxy process to handle the postprocess
-            result_queue = FusedIpcQueue(worker_queues.result_queue_addr,
-                                         is_server=False,
-                                         fuse_message=False,
-                                         name="worker_result_queue")
-
-    def notify_proxy_threads_to_quit():
-        # Signal the dispatcher thread in every frontend proxy to quit
-        if result_queue is not None:
-            result_queue.put(None)
-        elif frontend_result_queues is not None:
-            for q in frontend_result_queues:
-                q.put(None)
-        else:
-            assert result_queues is not None
-            for q in result_queues:
-                q.put(None)
 
     postprocess_worker_futures = []
     if is_leader and postproc_worker_config.enabled:
         logger_debug(f"initiate postprocess workers...", "yellow")
-
-        # Each postproc worker pushes to every frontend result lane (a
-        # single lane in single-frontend mode).
-        proxy_result_addrs = (multi_frontend_addrs
-                              if multi_frontend_addrs is not None else
-                              [worker_queues.result_queue_addr])
-
-        assert result_queues is not None
+        num_workers = postproc_worker_config.num_postprocess_workers
         # A reused worker process may still hold cyclic garbage from the LLM it
         # hosted before, including CUDA objects. Collect it here: a forked
         # postprocess worker that finalizes them aborts on CUDA.
         gc.collect()
-        postproc_worker_pool = ProcessPoolExecutor(
-            max_workers=postproc_worker_config.num_postprocess_workers)
-        for i in range(postproc_worker_config.num_postprocess_workers):
+        postproc_worker_pool = ProcessPoolExecutor(max_workers=num_workers)
+        for i in range(num_workers):
+            # Each reads its partition of the rows from the Engine service and
+            # pushes to every frontend's result lane.
             fut = postproc_worker_pool.submit(
                 postproc_worker_main,
-                result_queues[i].address,
-                proxy_result_addrs,
+                StepsSource(worker_queues.engine_addr, i, num_workers),
+                worker_queues.postproc_result_addrs,
                 postproc_worker_config.postprocess_tokenizer_dir,
                 PostprocWorker.default_record_creator,
                 postproc_worker_config.post_processor_hook,
@@ -574,15 +482,15 @@ def worker_main(
             postprocess_worker_futures.append(fut)
 
     # Error handling in the Worker/MPI process
-    #   1. During Executor initialization, the errors will be captured and
-    #      send back via request_error_queue.
-    #   2. During execution, the errors will be captured by ManagedThreads
-    #      a) For per-request error, the error will be send back via
-    #         result_queue, and eventually raised in handle_response() in
-    #         the main thread.
-    #      b) For system error, the error will be raised in the MPI process
-    #         and handled by future.done_callback, that will propagate the
-    #         error to the error_queue in the main thread.
+    #   1. During Executor initialization, the errors are reported to the
+    #      proxy through worker_init_status_queue.
+    #   2. During execution, the errors are captured by ManagedThreads
+    #      a) A per-request error ends its request with an error row on its
+    #         frontend's Steps stream.
+    #      b) A system error is raised in the MPI process and handled by
+    #         future.done_callback, which propagates it to the error_queue in
+    #         the main thread; the Engine service also sends it as the
+    #         engine's fatal event.
 
     mpi_comm().barrier()
     worker_process_identities = mpi_comm().allgather(
@@ -643,17 +551,31 @@ def worker_main(
             import torch._dynamo.config
             torch._dynamo.config.run_gc_after_compile = False
 
+    service: Optional[EngineService] = None
     with worker:
         try:
             worker.block_subordinates()
 
             if is_leader:
+                # Parse each received request while the executor waits on the GPU.
+                intake_gate = (worker.engine.wait_for_intake_window
+                               if isinstance(llm_args, TorchLlmArgs)
+                               and llm_args.enable_client_io_during_gpu_wait
+                               else None)
+                num_lanes = (postproc_worker_config.num_postprocess_workers
+                             if postproc_worker_config.enabled else
+                             worker_queues.num_frontends)
+                service = EngineService(
+                    worker,
+                    worker_queues.engine_addr,
+                    num_lanes,
+                    postprocess=postproc_worker_config.enabled,
+                    intake_gate=intake_gate)
+                worker.engine_service = service
                 if postproc_worker_config.enabled:
-                    worker.set_postproc_queues(result_queues)
-                elif frontend_result_queues is not None:
-                    worker.set_frontend_result_queues(frontend_result_queues)
+                    worker.set_postproc_queues(service.lanes)
                 else:
-                    worker.set_result_queue(result_queue)
+                    worker.set_frontend_result_queues(service.lanes)
 
                 # Send ready signal with confirmation
                 ready_msg = (ready_signal, None, worker_process_identities)
@@ -661,65 +583,22 @@ def worker_main(
                     logger.warning(
                         "Failed to deliver ready signal to proxy, continuing anyway"
                     )
-                if resource_governor_queue is not None:
-                    # Swap rank 0 to the proxy IPC queue after construction.
-                    # The resource-governor flag is already enabled on all
-                    # ranks.
-                    worker.engine.set_resource_governor_queue(
-                        resource_governor_queue)
-                if (isinstance(llm_args, TorchLlmArgs)
-                        and llm_args.enable_client_io_during_gpu_wait):
-                    # Parse each received request while the executor waits on the GPU.
-                    request_queue.parse_gate = worker.engine.wait_for_intake_window
 
-                for req in _incoming_requests(request_queue):
-                    if isinstance(req, CancellingRequest):
-                        worker.abort_request(req.id)
-                    elif isinstance(req, StartProfileRequest):
-                        # ``PyExecutor.start_profile`` raises
-                        # ``RequestError`` on the double-start path.
-                        # Capture it and propagate back to the proxy via
-                        # ``profile_ack_queue`` so the HTTP /start_profile
-                        # handler can return 409 in the IPC-proxy
-                        # deployment too.
-                        ack_err: Optional[str] = None
-                        try:
-                            worker.start_profile(output_dir=req.output_dir,
-                                                 num_steps=req.num_steps,
-                                                 start_step=req.start_step,
-                                                 activities=req.activities)
-                        except RequestError as e:
-                            logger.warning(f"start_profile rejected: {e}")
-                            ack_err = str(e)
-                        send_profile_ack("start", ack_err, req)
-                    elif isinstance(req, StopProfileRequest):
-                        # ``worker.stop_profile`` blocks until
-                        # ``PyExecutor.stop_profile`` has actually fired
-                        # the in-loop stop and exported the chrome trace
-                        # (or its 30s timeout elapsed). Acking only after
-                        # that return is what gives the proxy its
-                        # synchronous "trace is on disk" guarantee.
-                        ack_err = None
-                        try:
-                            worker.stop_profile()
-                        except RequestError as e:
-                            logger.warning(f"stop_profile rejected: {e}")
-                            ack_err = str(e)
-                        send_profile_ack("stop", ack_err, req)
-                    elif isinstance(req, wire.SubmitFrame):
-                        engine_server.submit(worker, req)
-                    else:
-                        raise ValueError(f"Unknown request type: {type(req)}")
-
-                notify_proxy_threads_to_quit()
+                # The frontends' requests reach the worker through the service
+                # until a frontend sends the shutdown command.
+                service.shutdown_requested.wait()
 
         except GenerationExecutorWorker.WorkerExit as e:
             # This will capture by the with-statement and exit normally.
             raise e
 
         except Exception as e:  # other critical errors
-            if is_leader:
-                notify_proxy_threads_to_quit()
+            if service is not None:
+                service.fatal(str(e))
             logger.error(traceback.format_exc())
             # This will be captured by mpi4py and handled by future.done_callback
             raise e
+
+        finally:
+            if service is not None:
+                service.stop(_SERVICE_STOP_GRACE_S)

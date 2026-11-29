@@ -596,7 +596,7 @@ class GenerationExecutor(ABC):
             os.environ.pop("TLLM_EXECUTOR_ATTACH_INFO", None)
             if attach_info.get("mode") != "classic":
                 raise ValueError(
-                    "TLLM_EXECUTOR_ATTACH_INFO only supports the classic IPC "
+                    "TLLM_EXECUTOR_ATTACH_INFO only supports the classic "
                     f"executor path, got mode={attach_info.get('mode')!r}")
             from .proxy import GenerationExecutorFrontendProxy
             frontend_id_env = os.getenv("TLLM_EXECUTOR_FRONTEND_ID")
@@ -607,9 +607,23 @@ class GenerationExecutor(ABC):
                     "by trtllm-serve when spawning attached frontends.")
             frontend_id = int(frontend_id_env)
             logger.info(f"Attaching executor frontend {frontend_id} to the "
-                        "running classic IPC worker")
+                        "running classic executor")
             return GenerationExecutorFrontendProxy(
                 attach_info,
+                frontend_id=frontend_id,
+                postproc_worker_config=postproc_worker_config,
+                is_llm_executor=is_llm_executor)
+
+        # An engine that serves the Engine service (engine.proto) and is
+        # already running: attach to it instead of launching rank 0.
+        engine_address = os.getenv("TLLM_ENGINE_ADDRESS")
+        if engine_address:
+            from .proxy import GenerationExecutorFrontendProxy
+            frontend_id = int(os.getenv("TLLM_EXECUTOR_FRONTEND_ID", "0"))
+            logger.info(f"Attaching executor frontend {frontend_id} to the "
+                        f"engine at {engine_address}")
+            return GenerationExecutorFrontendProxy(
+                {"engine_addr": engine_address},
                 frontend_id=frontend_id,
                 postproc_worker_config=postproc_worker_config,
                 is_llm_executor=is_llm_executor)

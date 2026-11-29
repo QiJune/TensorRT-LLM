@@ -349,22 +349,29 @@ class PostprocWorkerConfig:
 
 
 class WorkerCommIpcAddrs(NamedTuple):
-    ''' IPC addresses (str) and HMAC keys (bytes) for communication with the worker processes. '''
-    request_queue_addr: tuple[str, Optional[bytes]]
+    ''' Where rank 0 meets its frontends.
+
+    ``engine_addr`` is where rank 0 serves the Engine service
+    (engine_service.py), ``worker_init_status_queue_addr`` the address and
+    HMAC key of the proxy's startup status queue, and ``num_frontends`` the
+    frontends that read rows. With postprocess workers,
+    ``postproc_result_addrs`` are the frontends' result lanes, one per
+    frontend, which the workers push their outputs to.
+    '''
+    engine_addr: str
     worker_init_status_queue_addr: tuple[str, Optional[bytes]]
-    result_queue_addr: tuple[str, Optional[bytes]]
-    resource_governor_queue_addr: Optional[tuple[str, Optional[bytes]]] = None
-    # Multi-frontend serving: one result lane per frontend. When set, the
-    # rank0 worker BINDS the request queue (PULL) and routes responses to
-    # these lanes; result_queue_addr then aliases lane 0 (the launcher).
-    frontend_result_queue_addrs: Optional[list[tuple[str,
-                                                     Optional[bytes]]]] = None
-    # Worker -> proxy ack channel for synchronous control requests
-    # (currently: StartProfileRequest, StopProfileRequest). Lets the
-    # HTTP /start_profile and /stop_profile handlers wait for the worker
-    # to actually finish processing the request before returning, so the
-    # documented "trace is on disk by the time /stop_profile returns
-    # 200" contract holds in the IPC-proxy deployment too.
+    num_frontends: int = 1
+    postproc_result_addrs: Optional[list[tuple[str, Optional[bytes]]]] = None
+
+
+class StepsSource(NamedTuple):
+    """A postprocess worker's rows on the Engine service at ``address``.
+
+    They are the rows whose client id modulo ``partitions`` is ``partition``.
+    """
+    address: str
+    partition: int
+    partitions: int
 
 
 # Multi-frontend client_id namespacing: a FRONTEND_ID_BITS-wide frontend id
@@ -412,13 +419,13 @@ def bucket_responses_by_frontend(responses: list,
     return buckets
 
 
-def multi_frontend_request_addr(ipc_dir: str) -> str:
-    """The request ingress bound by the rank0 worker; frontends PUSH-connect."""
-    return f"ipc://{os.path.join(ipc_dir, 'request.sock')}"
+def engine_service_addr(socket_dir: str) -> str:
+    """The Unix socket rank 0 serves its Engine service on, in ``socket_dir``."""
+    return f"unix:{os.path.join(socket_dir, 'engine.sock')}"
 
 
 def multi_frontend_result_addr(ipc_dir: str, frontend_id: int) -> str:
-    """The result lane bound by a frontend; worker/postproc PUSH-connect."""
+    """The result lane bound by a frontend, which postprocess workers PUSH to."""
     return f"ipc://{os.path.join(ipc_dir, f'result_{frontend_id}.sock')}"
 
 
