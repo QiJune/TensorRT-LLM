@@ -32,11 +32,12 @@ from utils.util import skip_single_gpu
 from tensorrt_llm.executor import engine_server
 from tensorrt_llm.executor.base_worker import BaseWorker
 from tensorrt_llm.executor.request import GenerationRequest, LoRARequest
-from tensorrt_llm.executor.utils import RequestError
+from tensorrt_llm.executor.utils import ErrorResponse, RequestError
 from tensorrt_llm.executor.wire import SubmitFrame
 from tensorrt_llm.llmapi.engine_client import proto_wire
 from tensorrt_llm.llmapi.engine_client.rpc_proxy_mixin import RpcExecutorMixin
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.sampling_params import SamplingParams
 
 default_model_name = "Qwen3/Qwen3-0.6B"
@@ -442,6 +443,8 @@ def lora_identity_worker() -> BaseWorker:
     worker._lora_manager.cpp_lora_config = {}
     worker._lora_manager.load_from_ckpt.return_value = ["7"]
     worker.engine = Mock()
+    worker.mapping = Mapping()
+    worker.max_seq_len = None
     return worker
 
 
@@ -843,7 +846,6 @@ def test_prompt_adapter_rejected_before_loading_or_changing_tokens() -> None:
                        _frontend_results={},
                        _client_id_to_request_id={},
                        _handle_background_error=None)
-    worker._get_logprob_params.return_value = None
     with pytest.raises(RequestError, match="Prompt adapters are not supported"):
         BaseWorker.submit(worker, request)
     assert worker._results == {}
@@ -928,9 +930,10 @@ def _load_ray_executor(monkeypatch: pytest.MonkeyPatch) -> type:
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("executor_kind", ["rpc", "ray"])
 @pytest.mark.parametrize("unsupported_adapter", [False, True])
-def test_rpc_submit_rejects_prompt_adapters_before_dispatch(
+def test_rpc_submit_refuses_prompt_adapters_before_dispatch(
         monkeypatch: pytest.MonkeyPatch, executor_kind: str,
         unsupported_adapter: bool) -> None:
+    """A request the frontend refuses ends with its error and is never sent."""
     executor_class = RpcExecutorMixin if executor_kind == "rpc" else _load_ray_executor(
         monkeypatch)
     if unsupported_adapter:
@@ -951,16 +954,16 @@ def test_rpc_submit_rejects_prompt_adapters_before_dispatch(
                       postproc_config=SimpleNamespace(num_postprocess_workers=0,
                                                       enabled=False))
     proxy._get_next_client_id.return_value = 7
-    proxy._get_logprob_params.return_value = None
 
     if unsupported_adapter:
-        with pytest.raises(RequestError,
-                           match="Prompt adapters are not supported"):
-            executor_class.submit(proxy, request)
+        result = executor_class.submit(proxy, request)
         proxy.rpc_client.submit_frame.assert_not_called()
-        proxy._get_next_client_id.assert_not_called()
-        assert request.id is None
+        assert request.id == 7
+        # the error ended the result, which left _results
         assert proxy._results == {8: peer_result}
+        error = result.queue.get_nowait()
+        assert isinstance(error, ErrorResponse) and error.client_id == 7
+        assert "Prompt adapters are not supported" in error.error_msg
     else:
         result = executor_class.submit(proxy, request)
         proxy.rpc_client.submit_frame.assert_called_once()
@@ -986,18 +989,8 @@ def test_worker_enqueues_serializable_python_input_envelope(
     from tensorrt_llm.inputs.multimodal import MultimodalParams
     from tensorrt_llm.sampling_params import LogprobMode
 
-    captured = []
-    worker = object.__new__(BaseWorker)
-    worker.doing_shutdown = True
-    worker.start = lambda: None
-    worker._lora_manager = None
-    worker.max_seq_len = 20
-    worker._results = {}
-    worker._client_id_to_request_id = {}
-    worker._prepared_client_ids = set()
-    worker.engine = SimpleNamespace(
-        is_generation_model=True,
-        enqueue_request=lambda request: captured.append(request) or 42)
+    worker = fake_rank0(max_seq_len=20)
+    captured = worker.engine.enqueued
     request = GenerationRequest(
         prompt_token_ids=[1, 2, 3],
         sampling_params=SamplingParams(
@@ -1018,7 +1011,7 @@ def test_worker_enqueues_serializable_python_input_envelope(
 
     assert engine_server.submit(worker,
                                 proto_wire.encode(request, postprocess=False),
-                                raise_errors=True) == 42
+                                raise_errors=True) == 1
     assert len(captured) == 1
     envelope = captured[0]
     assert isinstance(envelope, ExecutorRequest)

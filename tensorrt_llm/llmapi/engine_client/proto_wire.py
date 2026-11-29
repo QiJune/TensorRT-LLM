@@ -4,18 +4,21 @@
 
 A frontend sends rank 0 each request as a ``SubmitBatch`` (``encode``), and the frontend and the
 postprocess workers read the rows of the ``StepOutput`` rank 0 sends them each step (``decode``)
-into objects ``GenerationResult`` reads. Python objects a message refers to (logits processors,
-model inputs no Value can say) travel beside it in the frame. A request rank 0 refuses gets its
-error from rank 0.
+into objects ``GenerationResult`` reads; a frontend hands them to its results (``deliver``). Python
+objects a message refers to (logits processors, model inputs no Value can say) travel beside it in
+the frame. A request the frontend refuses on sight does not reach rank 0: the frontend ends it with
+its error (``refuse``).
 """
 
 import functools
+from collections.abc import Iterable
 from typing import TYPE_CHECKING, Optional
 
 import numpy as np
 import torch
 
 from ...executor.logprobs import Logprob, LogProbsResult
+from ...executor.utils import ErrorResponse
 from ...executor.wire import (
     DISAGG_PHASES,
     DTYPES,
@@ -28,9 +31,13 @@ from ...executor.wire import (
     encode_disagg,
     encode_frontend_context,
     encode_multimodal,
+    encode_prefill_usage,
     native,
     tensor_ref,
 )
+from ...logger import logger
+from ..tracer import global_tracer
+from ..utils import _SyncQueue
 
 if TYPE_CHECKING:
     from ...executor.request import GenerationRequest
@@ -93,7 +100,7 @@ class StepRowOutputs(StepRowExtras):
 
     ``decode`` fills ``prompt_logprobs``, ``tensors`` ({name: (dtype, shape, bytes, device)}),
     ``output_groups``, the handoffs ``kv_export`` (a prefill part's, by DisaggregatedParams field)
-    and ``encoder_export`` (an encoder part's shared tensor handles: ``mm_embedding_handles``,
+    and ``encoder_export`` (an encoder part's shared tensor handles: ``multimodal_embedding_handles``,
     ``mrope_position_ids_handle`` and ``mrope_position_deltas_handle``), and ``prefill_usage``
     ((prompt_tokens, cached_tokens)); ``take_outputs`` turns the tensors into the logits and
     additional outputs ``_handle_sequence`` reads.
@@ -138,13 +145,33 @@ class StepRow:
     """One response of a ``StepFrame``, dispatched to its ``GenerationResult``."""
 
     __slots__ = ("client_id", "request_id", "result")
-    error_msg = None
 
 
 class StepRowError(StepRow):
-    """A row that ends its request with ``error_msg``."""
+    """A row that ends its request with ``error_msg``; its result is final."""
 
     __slots__ = ("error_msg",)
+
+
+def is_error(row) -> bool:
+    """Whether ``row`` ends its request with an error (its ``error_msg``).
+
+    Rank 0's errors are ``StepRowError`` rows as ``decode`` reads them; the frontend's, rank 0's in
+    its process and the postprocess workers' are ``ErrorResponse``s.
+    """
+    return isinstance(row, (StepRowError, ErrorResponse))
+
+
+def is_last(row) -> bool:
+    """Whether ``row`` is the last its request's result receives.
+
+    An error is; a row or a postprocess worker's output (``PostprocWorker.Output``) is when it is
+    final.
+    """
+    if isinstance(row, StepRow):
+        # an error row's result is final too
+        return row.result.is_final
+    return is_error(row) or row.is_final
 
 
 def release_undelivered(response) -> None:
@@ -158,7 +185,7 @@ def release_undelivered(response) -> None:
         if (export := response.result.encoder_export) is None:
             return
         handles = (
-            export.get("mm_embedding_handles"),
+            export.get("multimodal_embedding_handles"),
             export.get("mrope_position_ids_handle"),
             export.get("mrope_position_deltas_handle"),
         )
@@ -177,6 +204,40 @@ def release_undelivered(response) -> None:
     release_exported_handles(*handles)
 
 
+def deliver(rows: Iterable, results: dict, instant: Optional[str] = None) -> None:
+    """Hand each of ``rows`` to its request's result, which drops the result on its last row.
+
+    ``rows`` are rows, errors and postprocess workers' outputs; ``results`` holds the results by
+    client id. A row whose result is not there, its request having ended (a ``terminate`` verdict's
+    final output can come before the engine's last rows), is released and dropped. The results read
+    from an event loop are woken together once every row is on its queue. ``instant`` names a
+    tracer event logged for each row handed to a result.
+    """
+    async_queues = []
+    event_loop = None
+    for row in rows:
+        result = results.get(row.client_id)
+        if result is None:
+            logger.debug(f"dropped a row of client id {row.client_id}, which has no result")
+            release_undelivered(row)
+            continue
+        if instant is not None:
+            global_tracer().log_instant(instant)
+        queue = result.queue
+        if isinstance(queue, _SyncQueue):
+            # woken in bulk below
+            queue.put_nowait(row)
+            async_queues.append(queue)
+            # all the loops are identical
+            event_loop = event_loop or queue.loop
+        else:
+            queue.put(row)
+        if is_last(row):
+            results.pop(row.client_id, None)
+    if async_queues:
+        _SyncQueue.notify_many(event_loop, async_queues)
+
+
 def _thinking_budget(processors) -> Optional[tuple]:
     """(budget, start ids, end ids) when ``processors`` is a thinking budget alone, else None."""
     from ..thinking_budget import ThinkingBudgetLogitsProcessor
@@ -193,7 +254,7 @@ def _thinking_budget(processors) -> Optional[tuple]:
 
 
 def _refusal(request: "GenerationRequest", postprocess: bool) -> Optional[str]:
-    """The error rank 0 refuses ``request`` with on sight, as it refuses it, or None.
+    """The error the frontend refuses ``request`` with on sight, or None.
 
     ``postprocess`` is whether postprocess workers read the request's rows.
     """
@@ -213,16 +274,21 @@ def _refusal(request: "GenerationRequest", postprocess: bool) -> Optional[str]:
             return f"Unsupported embedding bias dtype {bias.dtype}"
     if (params := request.disaggregated_params) is not None:
         if params.request_type not in DISAGG_PHASES:
-            try:
-                params.get_request_type()
-            except ValueError as e:
-                return str(e)
+            return (
+                f"Unknown request type: {params.request_type}. Must be context_only, "
+                "generation_only or context_and_generation"
+            )
         if (
             params.request_type == "generation_only"
             and params.disagg_request_id is None
             and params.ctx_request_id is None
         ):
             return "A generation-only request needs disagg_request_id or ctx_request_id"
+        if params.ctx_usage is not None and encode_prefill_usage(params.ctx_usage) is None:
+            return (
+                "Unsupported ctx_usage: it must give prompt_tokens and "
+                "prompt_tokens_details.cached_tokens as integers"
+            )
     return None
 
 
@@ -308,9 +374,10 @@ def _cold(request: "GenerationRequest", postprocess: bool) -> Optional[dict]:
 
 
 def encode(request: "GenerationRequest", postprocess: bool) -> SubmitFrame:
-    """``request`` as a ``SubmitFrame``; one that rank 0 refuses, when it would.
+    """``request`` as a ``SubmitFrame``, its ``refusal`` set when the frontend refuses it on sight.
 
-    ``postprocess`` is whether postprocess workers read the request's rows.
+    ``postprocess`` is whether postprocess workers read the request's rows. A frontend sends no
+    refused frame: ``refuse`` ends its request with the refusal.
     """
     if (refusal := _refusal(request, postprocess)) is not None:
         return SubmitFrame(b"", (request.id,), refusal=refusal)
@@ -354,6 +421,21 @@ def encode(request: "GenerationRequest", postprocess: bool) -> SubmitFrame:
     except (TypeError, codec.NotCarried) as e:
         return SubmitFrame(b"", (request.id,), refusal=str(e))
     return SubmitFrame(data, (request.id,), objects or None)
+
+
+def refuse(frame: SubmitFrame, results: dict) -> bool:
+    """End the requests of ``frame`` with its refusal, when the frontend refused it on sight.
+
+    Returns whether it did; a refused frame goes no further. ``results`` holds the requests'
+    results by client id, as for ``deliver``.
+    """
+    if frame.refusal is None:
+        return False
+    deliver(
+        [ErrorResponse(client_id, frame.refusal, client_id) for client_id in frame.client_ids],
+        results,
+    )
+    return True
 
 
 @functools.cache

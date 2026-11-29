@@ -71,8 +71,8 @@ _SHARED_FOR_NOW = (
 # it returns GenerationResults and encodes and decodes the wire as a frontend does. Rank 0 starts
 # the postprocess workers; a precompile pool reuses the process-group helpers of the multi-node
 # launcher's guard script; PyExecutor creation starts the OpenEngine node service; rank 0 builds
-# the thinking-budget logits processor a proto request asks for; and tensorrt_llm._torch.LLM is
-# kept as an alias of the LLM class.
+# the thinking-budget logits processor from the budget a submitted request carries on the wire;
+# and tensorrt_llm._torch.LLM is kept as an alias of the LLM class.
 _ENGINE_USES_FRONTEND = frozenset(
     {
         ("tensorrt_llm.executor.base_worker", f"{_CLIENT}.executor", "GenerationExecutor"),

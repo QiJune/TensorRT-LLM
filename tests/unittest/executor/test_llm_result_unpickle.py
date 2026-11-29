@@ -12,13 +12,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""LlmResult on the worker -> proxy response path.
+"""LlmResult on the Ray result wait queue path.
 
-PyTorch-backend responses cross the RPC / IPC boundary pickled as LlmResponse
-objects carrying an LlmResult. Unpickling looks up __setstate__ on every
-LlmResult it rebuilds; the lookup must resolve on the class instead of falling
-into LlmResult.__getattr__, which raises AttributeError reading _result on the
-half-built object (CPU-only; no engine needed).
+The executor hands the responses of a request submitted with a Ray result wait
+queue to that queue, pickled as LlmResponse objects carrying an LlmResult.
+Unpickling looks up __setstate__ on every LlmResult it rebuilds; the lookup must
+resolve on the class instead of falling into LlmResult.__getattr__, which raises
+AttributeError reading _result on the half-built object (CPU-only; no engine
+needed).
 """
 
 import pickle

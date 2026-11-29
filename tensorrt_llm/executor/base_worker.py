@@ -43,7 +43,6 @@ from ..llmapi.engine_client.executor import GenerationExecutor
 from ..llmapi.engine_client.postproc_worker import PostprocWorker
 from ..llmapi.engine_client.result import GenerationResult
 from ..llmapi.llm_args import BaseLlmArgs, ExecutorMemoryType
-from ..llmapi.tracer import global_tracer
 from ..llmapi.utils import _SyncQueue, configure_cpu_affinity, logger_debug
 from ..tokenizer import TokenizerBase
 from . import engine_server
@@ -440,16 +439,15 @@ class BaseWorker(GenerationExecutor):
         if request.id is None:
             request.set_id(client_id)
 
-        logprob_params = self._get_logprob_params(request)
-
         result = GenerationResult(
             request,
             background_error_handler=self._handle_background_error,
             executor=self,
-            disaggregated_params=request.disaggregated_params,
-            logprob_params=logprob_params)
+            disaggregated_params=request.disaggregated_params)
 
         self._frontend_results[client_id] = result
+        # Rank 0 runs in this process: a request that it or the frontend
+        # refuses (the frame's refusal) raises its error here.
         try:
             engine_server.submit(self,
                                  proto_wire.encode(request, postprocess=False),
@@ -1366,7 +1364,10 @@ class AwaitResponseHelper:
         can_reach_client = (
             self._resolve_handler_kind()
             is AwaitResponseHelper.HandlerKind.single_process_worker)
-        pending_client_ids = list(self.worker._results.keys())
+        # the results callers in this process wait on, or the requests of the
+        # frontends behind rank 0's queues
+        pending_client_ids = list(self.worker._frontend_results
+                                  if can_reach_client else self.worker._results)
         if not pending_client_ids:
             logger.error(
                 f"Event-loop error with no pending results to wake: {error}")
@@ -1437,39 +1438,17 @@ class AwaitResponseHelper:
         return False
 
     def handle_for_worker(self, responses: List[tllm.Response]) -> None:
-        ''' Return the responses to asyncio.event_loop. '''
-        event_loop = None
-        async_queues = []
+        ''' Hand the rows of the responses to the results in this process. '''
         results = self.worker._frontend_results
+        rows = []
         for published in engine_server.publish_here(self.worker, responses):
-            rows = (proto_wire.decode(published, results) if isinstance(
-                published, StepFrame) else (published, ))
-            for row in rows:
-                result = results.get(row.client_id)
-                if result is None:
-                    proto_wire.release_undelivered(row)
-                    continue
-                queue = result.queue
-
-                # For AsyncQueue.sync_q, we will batch the events to avoid too
-                # many event notifications, thus put without wait here.
-                if isinstance(queue, _SyncQueue):
-                    global_tracer().log_instant("worker-rsp.put")
-                    queue.put_nowait(row)
-                    async_queues.append(queue)
-                    # all the loops are identical
-                    event_loop = event_loop or queue.loop
-                else:
-                    queue.put(row)
-
-                # the last row ends the result here; rank 0 dropped its record
-                # of the request when it published that row
-                if isinstance(row, ErrorResponse) or row.result.is_final:
-                    results.pop(row.client_id, None)
-
-        # Notify the events in bulk for performance.
-        if async_queues:
-            _SyncQueue.notify_many(event_loop, async_queues)
+            if isinstance(published, StepFrame):
+                rows.extend(proto_wire.decode(published, results))
+            else:
+                rows.append(published)
+        # the last row ends the result here; rank 0 dropped its record of the
+        # request when it published that row
+        proto_wire.deliver(rows, results, instant="worker-rsp.put")
 
     def handle_for_ipc_batched(self, responses: List[tllm.Response]) -> None:
         ''' Perform the IPC in batch explicitly. '''

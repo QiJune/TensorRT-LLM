@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import asyncio
 import traceback
-import types
 from dataclasses import dataclass
 from typing import (TYPE_CHECKING, Any, Callable, Dict, List, NamedTuple,
                     Optional)
@@ -12,17 +11,14 @@ import zmq
 from ..._utils import nvtx_range_debug
 from ...executor import wire
 from ...executor.ipc import ZeroMqQueue
-from ...executor.request import PostprocParams
 from ...executor.utils import ErrorResponse, bucket_responses_by_frontend
 from ...logger import logger
-from ...sampling_params import SamplingParams
 from ...tokenizer import TransformersTokenizer, load_hf_tokenizer
 from ..utils import print_traceback_on_error
 from . import proto_wire
 from .postprocessor_hook import load_post_processor_hook
 
 if TYPE_CHECKING:
-    from ...disaggregated_params import DisaggregatedParams
     from .result import DetokenizedGenerationResultBase, GenerationResult
 
 __all__ = [
@@ -38,14 +34,8 @@ class PostprocWorker:
     @dataclass
     class Input:
         rsp: "proto_wire.StepRow | ErrorResponse"
-
-        # The information necessary for creating a GenerationResult in the first Input for each request
-        sampling_params: Optional[SamplingParams] = None
-        postproc_params: Optional[PostprocParams] = None
-        disaggregated_params: Optional["DisaggregatedParams"] = None
-        streaming: Optional[bool] = None
-        # a proto row's request whose outputs start with the prompt: the prompt
-        prompt_token_ids: Optional[List[int]] = None
+        # what a request's record is built from, with the request's first row
+        context: Optional[wire.FrontendContext] = None
 
     class Output(NamedTuple):
         client_id: int
@@ -119,12 +109,12 @@ class PostprocWorker:
             inp: "PostprocWorker.Input", tokenizer: TransformersTokenizer
     ) -> "DetokenizedGenerationResultBase":
         from .result import DetokenizedGenerationResultBase
-        assert inp.sampling_params is not None
+        assert inp.context is not None
         return DetokenizedGenerationResultBase(
             inp.rsp.client_id,
-            sampling_params=inp.sampling_params,
-            postproc_params=inp.postproc_params,
-            streaming=inp.streaming,
+            sampling_params=inp.context.sampling_params,
+            postproc_params=inp.context.postproc_params,
+            streaming=inp.context.streaming,
             tokenizer=tokenizer)
 
     async def _handle_input(
@@ -137,19 +127,17 @@ class PostprocWorker:
             req_id = input.rsp.client_id
             if req_id not in self._records:
                 # TODO: support variant creation later
-                self._records[req_id] = self._record_creator(
-                    input, self._tokenizer)
+                record = self._record_creator(input, self._tokenizer)
+                self._records[req_id] = record
                 # Thread the hook onto the record here rather than
                 # via record_creator, so custom record_creators keep working.
-                self._records[
-                    req_id]._post_processor_hook = self._post_processor_hook
-                if input.disaggregated_params is not None:
-                    self._records[
-                        req_id]._disaggregated_params = input.disaggregated_params
-                if input.prompt_token_ids is not None:
-                    self._records[
-                        req_id]._generation_request = types.SimpleNamespace(
-                            prompt_token_ids=input.prompt_token_ids)
+                record._post_processor_hook = self._post_processor_hook
+                context = input.context
+                if context.disaggregated_params is not None:
+                    record._disaggregated_params = context.disaggregated_params
+                if context.prompt_token_ids is not None:
+                    # the prompt its outputs start with
+                    record.prompt_token_ids = context.prompt_token_ids
 
             record = self._records[req_id]
             record._handle_response(input.rsp)  # inplace
@@ -177,31 +165,21 @@ class PostprocWorker:
     def _step_inputs(self, frame: wire.StepFrame) -> list:
         """Turn the rows of a ``StepFrame`` into Inputs.
 
-        A request's first row brings the params its record is built from, and
-        an error row becomes an ErrorResponse.
+        A request's first row brings the context its record is built from, and
+        an error row becomes the ErrorResponse the frontends take.
         """
         contexts = proto_wire.frontend_contexts(frame)
         inputs = []
         # a new request's context says what it asked for until its record exists
         for row in proto_wire.decode(frame, self._records, contexts):
-            if isinstance(row, proto_wire.StepRowError):
+            if proto_wire.is_error(row):
                 inputs.append(
                     PostprocWorker.Input(
                         ErrorResponse(row.client_id, row.error_msg,
                                       row.request_id)))
                 continue
-            context = contexts.pop(row.client_id, None)
-            if context is None:
-                inputs.append(PostprocWorker.Input(row))
-                continue
             inputs.append(
-                PostprocWorker.Input(
-                    row,
-                    sampling_params=context.sampling_params,
-                    postproc_params=context.postproc_params,
-                    disaggregated_params=context.disaggregated_params,
-                    streaming=context.streaming,
-                    prompt_token_ids=context.prompt_token_ids))
+                PostprocWorker.Input(row, contexts.pop(row.client_id, None)))
         return inputs
 
     async def _batched_put(self):
@@ -231,13 +209,12 @@ class PostprocWorker:
                 inp, PostprocWorker.Input
             ), f"Expect PostprocWorker.Input, got {type(inp)}."
             client_id = inp.rsp.client_id
-            # ErrorResponse has no 'result' attribute; pass it through
-            # directly so the proxy handles it via its ErrorResponse path.
-            if isinstance(inp.rsp, ErrorResponse):
+            # an error goes to the frontend as it is, and ends the record
+            if proto_wire.is_error(inp.rsp):
                 batch.append(inp.rsp)
                 self._records.pop(client_id, None)
                 return
-            if client_id not in self._records and inp.sampling_params is None:
+            if client_id not in self._records and inp.context is None:
                 # a row after its request's record ended (its last row, its
                 # error, or a `terminate` verdict): no one receives it
                 proto_wire.release_undelivered(inp.rsp)

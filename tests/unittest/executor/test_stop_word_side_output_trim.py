@@ -65,6 +65,8 @@ def _handle(
         else None
     )
     response = SimpleNamespace(
+        finish_reasons=[finish_reason],
+        request_perf_metrics=None,
         output_token_ids=[list(generated)],
         cum_log_probs=None,
         log_probs=[[{token: Logprob(logprob=-0.5, rank=1)} for token in generated]],
@@ -78,13 +80,11 @@ def _handle(
     )
     result._done = True
     result._handle_sequence(
-        [finish_reason],
         response,
         0,
         None,
         None,
         output_token_ids=response.output_token_ids,
-        request_perf_metrics=None,
     )
     return result._outputs[0]
 
@@ -181,6 +181,8 @@ def test_sampler_logprobs_survive_prompt_response_wrapper(streaming, beam_search
     # responses carry only the newly generated tokens and logprobs.
     for step in range(2):
         response = SimpleNamespace(
+            finish_reasons=[tllm.FinishReason.NOT_FINISHED] * len(sequences),
+            request_perf_metrics=None,
             output_token_ids=[
                 tokens[: step + 1] if beam_search else tokens[step : step + 1]
                 for tokens in sequences
@@ -200,13 +202,11 @@ def test_sampler_logprobs_survive_prompt_response_wrapper(streaming, beam_search
         )
         for beam in range(len(sequences)):
             result._handle_sequence(
-                [tllm.FinishReason.NOT_FINISHED] * len(sequences),
                 response,
                 beam,
                 wrapped,
                 None,
                 output_token_ids=response.output_token_ids,
-                request_perf_metrics=None,
             )
 
     for beam, output in enumerate(result._outputs):
@@ -223,6 +223,8 @@ def test_generation_only_response_preserves_sampler_logprobs(first_token_logprob
     returned_tokens = tokens if first_token_logprob_transferred else tokens[1:]
     sampler_logprobs = [{token: Logprob(logprob=-0.5, rank=1)} for token in returned_tokens]
     response = SimpleNamespace(
+        finish_reasons=[tllm.FinishReason.NOT_FINISHED],
+        request_perf_metrics=None,
         output_token_ids=[tokens],
         cum_log_probs=None,
         log_probs=[sampler_logprobs],
@@ -236,13 +238,11 @@ def test_generation_only_response_preserves_sampler_logprobs(first_token_logprob
     )
 
     result._handle_sequence(
-        [tllm.FinishReason.NOT_FINISHED],
         response,
         0,
         None,
         None,
         output_token_ids=response.output_token_ids,
-        request_perf_metrics=None,
     )
 
     output = result._outputs[0]

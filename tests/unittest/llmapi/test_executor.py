@@ -29,6 +29,7 @@ from tensorrt_llm.executor.ipc import FusedIpcQueue, ZeroMqQueue
 from tensorrt_llm.executor.logprobs import Logprob
 from tensorrt_llm.executor.request import GenerationRequest
 from tensorrt_llm.executor.utils import RequestError
+from tensorrt_llm.executor.wire import FrontendContext
 from tensorrt_llm.inputs.multimodal import MultimodalInput, MultimodalParams
 from tensorrt_llm.llmapi.engine_client import proto_wire
 from tensorrt_llm.llmapi.engine_client.postproc_worker import PostprocWorker
@@ -97,6 +98,19 @@ def test_FusedIpcQueue():
 
     producer_thread.join()
     consumer_thread.join()
+
+
+def _context(
+        sampling_params: SamplingParams,
+        streaming: bool,
+        disaggregated_params: DisaggregatedParams | None = None
+) -> FrontendContext:
+    """The frontend context of a request without postprocess params."""
+    return FrontendContext(sampling_params=sampling_params,
+                           postproc_params=None,
+                           streaming=streaming,
+                           disaggregated_params=disaggregated_params,
+                           prompt_token_ids=None)
 
 
 def _streamed_rows(*token_ids: int) -> list:
@@ -183,9 +197,7 @@ def test_result_stream_sequence_alignment(beam_search: bool, streaming: bool,
                             PostprocWorker._handle_input(
                                 postprocessor,
                                 PostprocWorker.Input(
-                                    rsp=row,
-                                    sampling_params=sampling_params,
-                                    streaming=streaming)))
+                                    row, _context(sampling_params, streaming))))
                 else:
                     result._handle_response(row)
             for seq in sequences:
@@ -585,10 +597,10 @@ Output = PostprocWorker.Output
 
 
 def ResponsePostprocessWorker_record_creator(input: Input, tokenizer):
-    assert input.sampling_params is not None
+    assert input.context is not None
     return DetokenizedGenerationResultBase(
         id=input.rsp.client_id,
-        sampling_params=input.sampling_params,
+        sampling_params=input.context.sampling_params,
         tokenizer=tokenizer)
 
 
@@ -615,14 +627,11 @@ def test_ResponsePostprocessWorker():
 
     *rows, last = _streamed_rows(*[123] * 12)
     inputs = [
-        Input(rsp=row,
-              sampling_params=SamplingParams(max_tokens=4),
-              streaming=False) for row in rows
+        Input(row, _context(SamplingParams(max_tokens=4), streaming=False))
+        for row in rows
     ]
     inputs.append(
-        Input(rsp=last,
-              sampling_params=SamplingParams(max_tokens=4),
-              streaming=True))
+        Input(last, _context(SamplingParams(max_tokens=4), streaming=True)))
 
     def unbatch():
 
@@ -723,18 +732,15 @@ def test_PostprocWorker_disaggregated_params():
     first, last = _streamed_rows(42, 43)
     # First response carries disaggregated_params (transmitted once)
     input_pipe.put(
-        Input(rsp=first,
-              sampling_params=SamplingParams(max_tokens=4),
-              disaggregated_params=disagg_params,
-              streaming=True))
+        Input(
+            first,
+            _context(SamplingParams(max_tokens=4),
+                     streaming=True,
+                     disaggregated_params=disagg_params)))
 
-    # Subsequent streaming response — no disaggregated_params in Input,
-    # but the record should still have it from the first response
-    input_pipe.put(
-        Input(rsp=last,
-              sampling_params=None,
-              disaggregated_params=None,
-              streaming=None))
+    # Subsequent streaming response — no context in Input, but the record
+    # should still have the disaggregated_params from the first response
+    input_pipe.put(Input(last))
 
     for _ in range(2):
         out = out_pipe.get()

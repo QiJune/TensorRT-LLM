@@ -28,7 +28,6 @@ import torch
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState, LlmResponse, PerfTimingInfo
 from tensorrt_llm._torch.pyexecutor.response_utils import prepare_response
 from tensorrt_llm.bindings import executor as tllm
-from tensorrt_llm.disaggregated_params import DisaggregatedParams
 from tensorrt_llm.executor import engine_server, wire
 from tensorrt_llm.executor.logprobs import Logprob
 from tensorrt_llm.executor.request import GenerationRequest, LoRARequest
@@ -168,23 +167,6 @@ def _case_refusal(name: str) -> str:
 @pytest.mark.parametrize("name", list(cases.REFUSAL_CASES))
 def test_submit_refuses_with_the_recorded_error(name):
     snapshots.assert_recorded(_case_refusal(name), _recorded(f"refusals/{name}"), name)
-
-
-def _no_transceiver_error() -> str:
-    """What a disaggregated request fails with on a rank 0 without a KV cache transceiver."""
-    request = cases.base_request(7)
-    request.disaggregated_params = DisaggregatedParams(
-        request_type="context_only", disagg_request_id=3
-    )
-    frame = _crossed(proto_wire.encode(request, postprocess=False))
-    with pytest.raises(AssertionError) as raised:
-        engine_server.submit(fake_rank0(), frame)
-    return str(raised.value)
-
-
-def test_disagg_without_a_transceiver_fails_with_the_recorded_error():
-    error = _no_transceiver_error()
-    snapshots.assert_recorded(error, _recorded("refusals/no_transceiver"), "no transceiver")
 
 
 def _lora_load_error() -> str:
@@ -494,6 +476,22 @@ def test_a_response_the_wire_cannot_say_ends_its_request():
     )
 
 
+def test_a_row_rank_0_cannot_prepare_ends_its_request(monkeypatch):
+    prepare_row = engine_server._prepare_row
+
+    def prepare_row_but_100(entry, response, starts, ref):
+        if response.client_id == 100:
+            raise engine_server._Unsendable("a prompt logprob that is not a float32")
+        return prepare_row(entry, response, starts, ref)
+
+    monkeypatch.setattr(engine_server, "_prepare_row", prepare_row_but_100)
+    views, sent_types, _ = _flow(cases.RESPONSE_CASES["prompt_logprobs_2"], postprocess=False)
+    assert sent_types == {"StepFrame"}
+    failed = views[-1]["100"]
+    assert failed["done"]
+    assert failed["error"] == "cannot send the response: a prompt logprob that is not a float32"
+
+
 def test_beam_search_returning_fewer_sequences_than_beams_sends_their_logprobs():
     # n=1 of best_of=2: the executor's result holds the first beam, the logprobs both beams
     steps = 3
@@ -558,7 +556,6 @@ def _record() -> dict:
         entries[f"submit/lora_{source}"] = _submitted(_lora_request(source), _lora_rank0())
     for name in cases.REFUSAL_CASES:
         entries[f"refusals/{name}"] = _case_refusal(name)
-    entries["refusals/no_transceiver"] = _no_transceiver_error()
     entries["refusals/lora_load"] = _lora_load_error()
     for name, case in cases.RESPONSE_CASES.items():
         entries[f"responses/{name}"] = snapshots.step_changes(_flow(case, postprocess=False)[0])
@@ -575,8 +572,8 @@ if __name__ == "__main__":
     parser.add_argument(
         "--record",
         action="store_true",
-        required=True,
         help=f"write {SNAPSHOTS.name} from the code as it stands",
     )
-    parser.parse_args()
+    if not parser.parse_args().record:
+        parser.error("say --record to write the snapshots")
     snapshots.dump(SNAPSHOTS, _record())

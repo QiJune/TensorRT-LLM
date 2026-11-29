@@ -35,7 +35,7 @@ from ...executor.request import (DEFAULT_REQUEST_PRIORITY, GenerationRequest,
                                  PromptAdapterRequest)
 from ...executor.utils import (PostprocWorkerConfig, ProcessPoolExecutorSession,
                                RequestError)
-from ...sampling_params import LogprobParams, SamplingParams
+from ...sampling_params import SamplingParams
 from ...scheduling_params import SchedulingParams
 from ...tokenizer import TokenizerBase
 from ..llm_args import BaseLlmArgs, TorchLlmArgs
@@ -235,22 +235,6 @@ class GenerationExecutor(ABC):
         # (self._last_client_id + 1) % UINT64_MAX
         self._last_client_id = (self._last_client_id + 1) & ((1 << 64) - 1)
         return self._last_client_id
-
-    def _get_logprob_params(
-            self, request: GenerationRequest) -> Optional[LogprobParams]:
-        """Store fields needed to compute prompt logprobs from context logits."""
-        logprob_params = None
-        if request.sampling_params.prompt_logprobs is not None:
-            logprob_params = LogprobParams(
-                prompt_logprobs=request.sampling_params.prompt_logprobs,
-                # drop logits if users didn't explicitly ask for it, or if it's using PostProcess flow
-                drop_context_logits=(
-                    not request.sampling_params.return_context_logits)
-                or self.postproc_config.num_postprocess_workers > 0,
-                prompt_logprobs_simple_format=request.sampling_params.
-                prompt_logprobs_simple_format)
-
-        return logprob_params
 
     def _maybe_initialize_iteration_results(self):
         if self._is_llm_executor:

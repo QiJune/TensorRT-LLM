@@ -3,11 +3,10 @@
 """submit() must register the GenerationResult before the RPC send.
 
 The response loop runs on another thread and handle_responses() drops any
-response whose client_id is not in _results ("Received response for unknown
-client_id"). A request that completes before the submitting thread reaches the
-registration -- a short generation, or the submitter stalled between the send
-and the registration -- therefore lost its final response and the caller waited
-for it forever (seen as 1800 s request timeouts in disaggregated serving).
+response whose client_id is not in _results. A request that completes before
+the submitting thread reaches the registration -- a short generation, or the
+submitter stalled between the send and the registration -- would lose its final
+response, and the caller would wait for it forever.
 """
 
 import importlib.util
@@ -109,7 +108,7 @@ def test_response_arriving_during_send_is_delivered(cls):
 
     assert proxy.rpc_client.sent == [request.id]
     # The final response was delivered to the result queue instead of being
-    # dropped as "unknown client_id" ...
+    # dropped for a client_id with no result ...
     delivered = result.queue.get_nowait()
     assert delivered.client_id == request.id and delivered.result.is_final
     # ... and, being final, the registration was released.

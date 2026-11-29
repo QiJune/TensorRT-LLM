@@ -97,13 +97,13 @@ nb::object own(PyObject* o)
     return nb::steal(o);
 }
 
-nb::object getattrOrThrow(nb::handle h, nb::handle name)
+nb::object getAttr(nb::handle h, nb::handle name)
 {
     return own(PyObject_GetAttr(h.ptr(), name.ptr()));
 }
 
 // An attribute some responses lack (getattr(obj, name, default) in Python).
-nb::object getattrOr(nb::handle h, nb::handle name, nb::handle fallback)
+nb::object getAttrOr(nb::handle h, nb::handle name, nb::handle fallback)
 {
     PyObject* v = PyObject_GetAttr(h.ptr(), name.ptr());
     if (v == nullptr)
@@ -136,6 +136,16 @@ bool isTrue(nb::handle h)
     return truth == 1;
 }
 
+// What PyLong_AsLongLongAndOverflow gave, when it fits int32_t; else nullopt.
+std::optional<int32_t> int32From(long long v, int overflow)
+{
+    if (overflow != 0 || v < std::numeric_limits<int32_t>::min() || v > std::numeric_limits<int32_t>::max())
+    {
+        return std::nullopt;
+    }
+    return static_cast<int32_t>(v);
+}
+
 // An int that fits int32_t, or nullopt; sets no Python error.
 std::optional<int32_t> int32Of(PyObject* o)
 {
@@ -145,11 +155,7 @@ std::optional<int32_t> int32Of(PyObject* o)
     }
     int overflow = 0;
     long long const v = PyLong_AsLongLongAndOverflow(o, &overflow);
-    if (overflow != 0 || v < std::numeric_limits<int32_t>::min() || v > std::numeric_limits<int32_t>::max())
-    {
-        return std::nullopt;
-    }
-    return static_cast<int32_t>(v);
+    return int32From(v, overflow);
 }
 
 // A class the caller passed, for PyObject_TypeCheck and tp_new.
@@ -160,6 +166,29 @@ PyTypeObject* asType(nb::handle h)
         throw nb::type_error("expected a class");
     }
     return reinterpret_cast<PyTypeObject*>(h.ptr());
+}
+
+// A bytes value the caller passed, for the field it names; a TypeError otherwise.
+nb::bytes asBytes(nb::handle v, char const* field)
+{
+    if (!PyBytes_Check(v.ptr()))
+    {
+        throw nb::type_error((std::string(field) + " must be bytes").c_str());
+    }
+    return nb::borrow<nb::bytes>(v);
+}
+
+constexpr double kNsPerSecond = 1e9;
+
+// Seconds as nanoseconds, rounded to the nearest.
+uint64_t secondsToNs(double s)
+{
+    return static_cast<uint64_t>(std::llround(s * kNsPerSecond));
+}
+
+double nsToSeconds(uint64_t ns)
+{
+    return static_cast<double>(ns) / kNsPerSecond;
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -179,11 +208,12 @@ void putTokens(Tokens* out, nb::handle ids)
             {
                 throw nb::python_error();
             }
-            if (overflow != 0 || v < std::numeric_limits<int32_t>::min() || v > std::numeric_limits<int32_t>::max())
+            std::optional<int32_t> const id = int32From(v, overflow);
+            if (!id)
             {
                 throw NotCarried("a token id does not fit in int32");
             }
-            out->AddAlreadyReserved(static_cast<int32_t>(v));
+            out->AddAlreadyReserved(*id);
         }
         return;
     }
@@ -299,7 +329,7 @@ void putSampling(tle::SamplingConfig const& c, ev1::Sampling* s, ev1::Stopping* 
     }
 }
 
-// A key of the cold-field dict, or a null handle.
+// A dict's value under a string key (the cold-field dict, a row's prepared dict), or a null handle.
 nb::handle key(nb::handle dict, char const* name)
 {
     return PyDict_GetItemString(dict.ptr(), name);
@@ -605,8 +635,10 @@ nb::object valueOf(ev1::Value const& v, nb::list const* objects)
         return d;
     }
     case ev1::Value::kObject: return objectAt(v.object(), objects);
-    default: return nb::none();
+    case ev1::Value::kNone:
+    case ev1::Value::KIND_NOT_SET: return nb::none();
     }
+    throw std::runtime_error("a Value of a kind this codec does not know");
 }
 
 // A handoff sealed for serve to pass on: a Value, serialized. It holds no objects, since serve passes
@@ -620,11 +652,17 @@ std::string seal(nb::handle v)
     return s;
 }
 
-nb::object unseal(std::string const& s)
+// The Value a sealed handoff holds.
+ev1::Value parseHandoff(std::string const& s)
 {
     ev1::Value value;
     check(value.ParseFromString(s), "malformed handoff");
-    return valueOf(value, nullptr);
+    return value;
+}
+
+nb::object unseal(std::string const& s)
+{
+    return valueOf(parseHandoff(s), nullptr);
 }
 
 // A string-keyed field of a map Value, or null.
@@ -708,7 +746,7 @@ void putCold(nb::handle cold, ev1::Request* q, nb::list* objects)
     }
     if (nb::handle v = key(cold, "kv_hints"))
     {
-        nb::bytes data = nb::borrow<nb::bytes>(v);
+        nb::bytes data = asBytes(v, "kv_hints");
         q->mutable_kv()->set_kv_hints(data.c_str(), data.size());
     }
     if (nb::handle v = key(cold, "lora")) // (id, path, ckpt source)
@@ -764,7 +802,7 @@ void putCold(nb::handle cold, ev1::Request* q, nb::list* objects)
     }
     if (nb::handle v = key(cold, "frontend_context"))
     {
-        nb::bytes data = nb::borrow<nb::bytes>(v);
+        nb::bytes data = asBytes(v, "frontend_context");
         q->set_frontend_context(data.c_str(), data.size());
     }
     if (nb::handle v = key(cold, "prompt_trimmed_prefix"))
@@ -885,7 +923,7 @@ nb::bytes encodeRequests(nb::list items, nb::list objects)
         {
             // seconds on the steady clock, as a float or as the timedelta bindings.steady_clock_now() gives
             double const arrival = nb::cast<std::chrono::duration<double>>(t[12]).count();
-            sched->set_arrival_time_ns(static_cast<uint64_t>(std::llround(arrival * 1e9)));
+            sched->set_arrival_time_ns(secondsToNs(arrival));
         }
         if (!t[13].is_none())
         {
@@ -894,7 +932,10 @@ nb::bytes encodeRequests(nb::list items, nb::list objects)
         putCold(t[14], q, &objects);
     }
     std::string s;
-    check(batch.SerializeToString(&s), "cannot serialize SubmitBatch");
+    {
+        nb::gil_scoped_release nogil;
+        check(batch.SerializeToString(&s), "cannot serialize SubmitBatch");
+    }
     return nb::bytes(s.data(), s.size());
 }
 
@@ -1021,8 +1062,9 @@ std::optional<tle::GuidedDecodingParams> toGuided(ev1::Request const& q)
     case ev1::GuidedDecoding::kEbnfGrammar: return tle::GuidedDecodingParams(Type::kEBNF_GRAMMAR, g.ebnf_grammar());
     case ev1::GuidedDecoding::kStructuralTag:
         return tle::GuidedDecodingParams(Type::kSTRUCTURAL_TAG, g.structural_tag());
-    default: return std::nullopt;
+    case ev1::GuidedDecoding::GUIDE_NOT_SET: return std::nullopt;
     }
+    throw std::runtime_error("a guide this codec does not know");
 }
 
 std::optional<tle::KvCacheRetentionConfig> toRetention(ev1::KvOptions const& kv)
@@ -1074,8 +1116,10 @@ tle::RequestType requestType(ev1::Request const& q)
     }
     switch (q.disagg().phase())
     {
+    case ev1::DISAGG_PHASE_BOTH: return tle::RequestType::REQUEST_TYPE_CONTEXT_AND_GENERATION;
     case ev1::DISAGG_PHASE_CONTEXT_ONLY: return tle::RequestType::REQUEST_TYPE_CONTEXT_ONLY;
     case ev1::DISAGG_PHASE_GENERATION_ONLY: return tle::RequestType::REQUEST_TYPE_GENERATION_ONLY;
+    // DisaggPhase is an open proto3 enum: a value this build does not name runs both phases
     default: return tle::RequestType::REQUEST_TYPE_CONTEXT_AND_GENERATION;
     }
 }
@@ -1095,6 +1139,15 @@ std::optional<tle::VecTokens> tokensOf(ev1::Value const* v)
     return tokens;
 }
 
+// The keys of a prefill part's sealed handoff (RowExtra.kv_export, Disagg.kv_import), named after
+// DisaggregatedParams' fields.
+constexpr char const* kHandoffCtxRequestId = "ctx_request_id";
+constexpr char const* kHandoffFirstGenTokens = "first_gen_tokens";
+constexpr char const* kHandoffDraftTokens = "draft_tokens";
+constexpr char const* kHandoffCtxDpRank = "ctx_dp_rank";
+constexpr char const* kHandoffCtxInfoEndpoint = "ctx_info_endpoint";
+constexpr char const* kHandoffOpaqueState = "opaque_state";
+
 // What DisaggregatedParams.get_context_phase_params gives a decode part's request, from the
 // handoff the prefill part sealed (a map of DisaggregatedParams' fields).
 std::optional<tle::ContextPhaseParams> toContextPhase(ev1::Request const& q)
@@ -1104,8 +1157,7 @@ std::optional<tle::ContextPhaseParams> toContextPhase(ev1::Request const& q)
         return std::nullopt;
     }
     auto const& d = q.disagg();
-    ev1::Value h;
-    check(h.ParseFromString(d.kv_import()), "malformed kv_import");
+    ev1::Value const h = parseHandoff(d.kv_import());
     auto integer = [&](char const* name) -> std::optional<int64_t>
     {
         auto const* f = field(h, name);
@@ -1113,20 +1165,20 @@ std::optional<tle::ContextPhaseParams> toContextPhase(ev1::Request const& q)
                                                                       : std::nullopt;
     };
     auto const reqId = static_cast<tle::ContextPhaseParams::RequestIdType>(
-        d.has_disagg_request_id() ? d.disagg_request_id() : integer("ctx_request_id").value_or(0));
-    tle::VecTokens firstGen = tokensOf(field(h, "first_gen_tokens")).value_or(tle::VecTokens{});
-    std::optional<tle::VecTokens> draft = tokensOf(field(h, "draft_tokens"));
+        d.has_disagg_request_id() ? d.disagg_request_id() : integer(kHandoffCtxRequestId).value_or(0));
+    tle::VecTokens firstGen = tokensOf(field(h, kHandoffFirstGenTokens)).value_or(tle::VecTokens{});
+    std::optional<tle::VecTokens> draft = tokensOf(field(h, kHandoffDraftTokens));
     std::optional<tle::SizeType32> dpRank;
-    if (auto rank = integer("ctx_dp_rank"))
+    if (auto rank = integer(kHandoffCtxDpRank))
     {
         dpRank = static_cast<tle::SizeType32>(*rank);
     }
     std::optional<std::string> endpoint;
-    if (auto const* f = field(h, "ctx_info_endpoint"); f != nullptr && f->kind_case() == ev1::Value::kText)
+    if (auto const* f = field(h, kHandoffCtxInfoEndpoint); f != nullptr && f->kind_case() == ev1::Value::kText)
     {
         endpoint = f->text();
     }
-    if (auto const* f = field(h, "opaque_state"); f != nullptr && f->kind_case() == ev1::Value::kRaw)
+    if (auto const* f = field(h, kHandoffOpaqueState); f != nullptr && f->kind_case() == ev1::Value::kRaw)
     {
         return tle::ContextPhaseParams(std::move(firstGen), reqId, std::vector<char>(f->raw().begin(), f->raw().end()),
             std::move(draft), dpRank, std::move(endpoint));
@@ -1308,13 +1360,8 @@ nb::list ingress(
 {
     struct Built
     {
-        uint64_t handle;
         std::optional<tle::Request> request;
         MaxTokens maxTokens;
-        std::optional<uint32_t> logprobs;
-        int logprobsMode;
-        std::optional<int32_t> endId;
-        std::optional<double> arrival;
         std::string error; // building or reading the request failed
     };
 
@@ -1329,23 +1376,16 @@ nb::list ingress(
         for (auto const& q : batch.requests())
         {
             auto const& stop = q.stopping();
-            Built b{q.handle(), std::nullopt,
-                deduceMaxTokens(static_cast<int64_t>(q.prompt_size()) + q.prompt_trimmed_prefix(),
-                    stop.has_max_new_tokens() ? std::optional<int64_t>(stop.max_new_tokens()) : std::nullopt, maxSeqLen,
-                    cpSize, isGenerationModel),
-                q.output().has_logprobs() ? std::optional<uint32_t>(q.output().logprobs()) : std::nullopt,
-                static_cast<int>(q.output().logprobs_mode()),
-                stop.has_end_id() ? std::optional<int32_t>(stop.end_id()) : std::nullopt,
-                // a division, as the frontend's seconds came from one
-                q.scheduling().arrival_time_ns() ? std::optional<double>(q.scheduling().arrival_time_ns() / 1e9)
-                                                 : std::nullopt};
+            Built b{.maxTokens = deduceMaxTokens(static_cast<int64_t>(q.prompt_size()) + q.prompt_trimmed_prefix(),
+                        stop.has_max_new_tokens() ? std::optional<int64_t>(stop.max_new_tokens()) : std::nullopt,
+                        maxSeqLen, cpSize, isGenerationModel)};
             if (!isError(b.maxTokens.status))
             {
                 try
                 {
                     std::optional<tle::SizeType32> endId = stop.ignore_eos()
                         ? std::optional<tle::SizeType32>(-1)
-                        : opt<tle::SizeType32>(b.endId.has_value(), b.endId.value_or(0));
+                        : opt<tle::SizeType32>(stop.has_end_id(), stop.end_id());
                     tle::OutputConfig output = toOutput(q.output());
                     std::optional<tle::VecTokens> encoderInput;
                     if (q.encoder_input_size())
@@ -1354,12 +1394,14 @@ nb::list ingress(
                     }
                     b.request.emplace(tle::VecTokens(q.prompt().begin(), q.prompt().end()),
                         static_cast<tle::SizeType32>(b.maxTokens.value), q.stream(), toSampling(q.sampling(), stop),
-                        output, endId, std::nullopt, wordLists(stop.bad()), wordLists(stop.stop()), std::nullopt,
-                        std::nullopt, std::nullopt, std::nullopt, toRetention(q.kv()), std::move(encoderInput),
-                        static_cast<tle::IdType>(q.handle()),
+                        output, endId, /*positionIds=*/std::nullopt, wordLists(stop.bad()), wordLists(stop.stop()),
+                        /*embeddingBias=*/std::nullopt, /*multimodalInput=*/std::nullopt,
+                        /*mRopeConfig=*/std::nullopt, /*loraConfig=*/std::nullopt, toRetention(q.kv()),
+                        std::move(encoderInput), static_cast<tle::IdType>(q.handle()),
                         /*returnAllGeneratedTokens=*/false,
                         q.scheduling().has_priority() ? q.scheduling().priority() : tle::Request::kDefaultPriority,
-                        requestType(q), toContextPhase(q), std::nullopt, std::nullopt, toGuided(q), std::nullopt,
+                        requestType(q), toContextPhase(q), /*encoderInputFeatures=*/std::nullopt,
+                        /*encoderOutputLength=*/std::nullopt, toGuided(q), /*allottedTimeMs=*/std::nullopt,
                         q.has_disagg()
                             ? opt<tle::IdType>(q.disagg().has_disagg_request_id(), q.disagg().disagg_request_id())
                             : std::optional<tle::IdType>(0),
@@ -1399,10 +1441,16 @@ nb::list ingress(
             }
             extra["error"] = b.error;
         }
-        out.append(nb::make_tuple(b.handle, req, static_cast<int>(b.maxTokens.status), b.maxTokens.asked,
-            b.maxTokens.limit, b.logprobs ? nb::cast(*b.logprobs) : nb::none(), b.logprobsMode,
-            b.endId ? nb::cast(*b.endId) : nb::none(), b.arrival ? nb::cast(*b.arrival) : nb::none(), extra,
-            static_cast<int>(requestKind(q.sampling())), q.output().decoding_stats()));
+        auto const& output = q.output();
+        auto const& stop = q.stopping();
+        uint64_t const arrivalNs = q.scheduling().arrival_time_ns();
+        // end_id as the request gave it, also under ignore_eos: the executor's Request has -1 then
+        out.append(nb::make_tuple(q.handle(), req, static_cast<int>(b.maxTokens.status), b.maxTokens.asked,
+            b.maxTokens.limit, output.has_logprobs() ? nb::cast(output.logprobs()) : nb::none(),
+            static_cast<int>(output.logprobs_mode()), stop.has_end_id() ? nb::cast(stop.end_id()) : nb::none(),
+            // a division, as the frontend's seconds came from one
+            arrivalNs != 0 ? nb::cast(nsToSeconds(arrivalNs)) : nb::none(), extra,
+            static_cast<int>(requestKind(q.sampling())), output.decoding_stats()));
     }
     return out;
 }
@@ -1518,8 +1566,7 @@ struct BeamLogprobs
 // One response: one row per beam (one row unless beam search).
 struct Row
 {
-    nb::handle response; // borrowed from the caller's list
-    nb::object entry;    // its RequestEntry
+    nb::object entry; // its RequestEntry; set once the response is known to be its request's
     uint64_t handle = 0;
     int lane = 0;
     bool takesFirst = false;           // the request's first row: clears RequestEntry.first once it goes out
@@ -1570,6 +1617,33 @@ void require(bool ok, char const* what)
     }
 }
 
+// The request-level prefill counters that PromptInfo and FinalInfo both carry.
+struct PrefillCounters
+{
+    uint32_t cachedTokens = 0;
+    uint32_t ctxComputedTokens = 0;
+    int32_t ctxFirstBegin = -1;
+    uint32_t ctxNumChunks = 0;
+};
+
+template <class Info>
+void putCounters(PrefillCounters const& c, Info& info)
+{
+    info.set_cached_tokens(c.cachedTokens);
+    info.set_ctx_computed_tokens(c.ctxComputedTokens);
+    info.set_ctx_first_begin(c.ctxFirstBegin);
+    info.set_ctx_num_chunks(c.ctxNumChunks);
+}
+
+template <class Info>
+PrefillCounters countersOf(Info const& info)
+{
+    return {.cachedTokens = info.cached_tokens(),
+        .ctxComputedTokens = info.ctx_computed_tokens(),
+        .ctxFirstBegin = info.ctx_first_begin(),
+        .ctxNumChunks = info.ctx_num_chunks()};
+}
+
 // The sampler's dict[int, Logprob] for one token: the sampled token first, then the top-k by
 // rank, where a sampled token that is among the top-k carries its top-k entry. A sampled token's
 // rank of None (not computed) goes as 0.
@@ -1583,10 +1657,10 @@ void takeLogprobs(nb::handle dict, BeamLogprobs& out)
     while (PyDict_Next(dict.ptr(), &pos, &key, &value))
     {
         std::optional<int32_t> const id = int32Of(key);
-        nb::object rank = getattrOrThrow(value, n.rank);
+        nb::object rank = getAttr(value, n.rank);
         require(id.has_value(), "a logprob of a token id that does not fit in int32");
         require(!rank.is_none() || entries.empty(), "a top-k logprob without a rank");
-        double const lp = nb::cast<double>(getattrOrThrow(value, n.logprob));
+        double const lp = nb::cast<double>(getAttr(value, n.logprob));
         require(isFloat32(lp), "a logprob that is not a float32");
         entries.push_back({*id, static_cast<float>(lp), rank.is_none() ? 0 : nb::cast<int64_t>(rank)});
     }
@@ -1622,8 +1696,8 @@ void takeLogprobs(nb::handle dict, BeamLogprobs& out)
 void takeBeamLogprobs(nb::handle storage, Row& row)
 {
     auto const& n = names();
-    nb::object perBeam = getattrOr(storage, n.logProbs, Py_None);
-    nb::object cum = getattrOr(storage, n.cumLogProbs, Py_None);
+    nb::object perBeam = getAttrOr(storage, n.logProbs, Py_None);
+    nb::object cum = getAttrOr(storage, n.cumLogProbs, Py_None);
     if (perBeam.is_none() || cum.is_none())
     {
         return;
@@ -1663,8 +1737,8 @@ void takeBeamLogprobs(nb::handle storage, Row& row)
 void takeSpec(nb::handle result, nb::handle totals, Row& row)
 {
     auto const& n = names();
-    nb::object drafted = getattrOr(result, n.perPosDrafted, Py_None);
-    nb::object accepted = getattrOr(result, n.perPosAccepted, Py_None);
+    nb::object drafted = getAttrOr(result, n.perPosDrafted, Py_None);
+    nb::object accepted = getAttrOr(result, n.perPosAccepted, Py_None);
     if (drafted.is_none() && accepted.is_none() && totals.is_none())
     {
         return;
@@ -1694,7 +1768,7 @@ uint64_t toNs(nb::handle v)
     require(PyFloat_Check(v.ptr()) || PyLong_Check(v.ptr()), "a time that is not a number");
     double const s = nb::cast<double>(v);
     require(s >= 0., "a negative time");
-    return static_cast<uint64_t>(std::llround(s * 1e9));
+    return secondsToNs(s);
 }
 
 // A GPU time in milliseconds; an int 0 is the executor's "not measured yet".
@@ -1812,9 +1886,14 @@ void takeBreakdown(nb::handle dict, ev1::TimeBreakdown* out)
 
 // What engine_server.publish prepared in Python for a row: prompt logprobs as (ids, logprobs, ranks,
 // top-k ends, top-k ids, top-k logprobs), tensors as {name: (dtype, shape, bytes, device)}, their
-// bytes beside the message, and the tensor groups the row has.
+// bytes beside the message, and the tensor groups the row has; or the error it could not prepare
+// the row for, which the row's request ends with.
 void takePrepared(nb::handle prepared, Row& row)
 {
+    if (nb::handle v = key(prepared, "error"))
+    {
+        throw RowError(nb::cast<std::string>(v));
+    }
     if (nb::handle v = key(prepared, "prompt_logprobs"))
     {
         require(row.prompt.has_value(), "prompt logprobs on a row that does not start its sequence");
@@ -1860,7 +1939,7 @@ void takePrepared(nb::handle prepared, Row& row)
             row.tensors.emplace_back(nb::cast<std::string>(nb::handle(name)), std::move(ref));
         }
     }
-    if (nb::handle v = key(prepared, "groups"))
+    if (nb::handle v = key(prepared, "output_groups"))
     {
         for (nb::handle g : v)
         {
@@ -1871,15 +1950,16 @@ void takePrepared(nb::handle prepared, Row& row)
 
 // Reads one response under the GIL, leaving its RequestEntry as it is; it changes only once the
 // row goes out. Returns false for a response no RequestEntry waits for. Raises RowError for one the
-// wire cannot say, once row.entry, handle and lane are set. byWorker: the lanes are postprocess
-// workers, a request's by its client id modulo their number; else frontends, by the client id's
-// high bits. prepared: what engine_server.publish prepared in Python, by response index. seen: the
-// client ids of this batch's earlier responses.
+// wire cannot say; whatever it raises once row.entry is set (after handle and lane) is the
+// request's error. byWorker: the lanes are postprocess workers, a request's by its client id modulo
+// their number; else frontends, by the client id's high bits. prepared: what
+// engine_server.publish prepared in Python, by response index. seen: the client ids of this
+// batch's earlier responses.
 bool takeRow(nb::handle response, size_t index, nb::handle results, int numLanes, bool byWorker, int frontendShift,
     nb::handle prepared, std::unordered_set<uint64_t>& seen, Row& row)
 {
     auto const& n = names();
-    nb::object cid = getattrOr(response, n.clientId, Py_None);
+    nb::object cid = getAttrOr(response, n.clientId, Py_None);
     if (!PyLong_Check(cid.ptr()))
     {
         return false;
@@ -1893,10 +1973,7 @@ bool takeRow(nb::handle response, size_t index, nb::handle results, int numLanes
         }
         return false;
     }
-    row.response = response;
-    row.entry = nb::borrow(entry);
     row.handle = nb::cast<uint64_t>(cid);
-    bool const repeat = !seen.insert(row.handle).second;
     if (byWorker)
     {
         row.lane = static_cast<int>(row.handle % static_cast<uint64_t>(numLanes));
@@ -1906,25 +1983,27 @@ bool takeRow(nb::handle response, size_t index, nb::handle results, int numLanes
         int const frontend = static_cast<int>(row.handle >> frontendShift);
         row.lane = frontend < numLanes ? frontend : 0;
     }
-    row.kind = static_cast<Kind>(nb::cast<int>(getattrOrThrow(entry, n.kind)));
-    row.stats = getattrOrThrow(entry, n.decodingStats).ptr() == Py_True;
+    row.entry = nb::borrow(entry);
+    bool const repeat = !seen.insert(row.handle).second;
+    row.kind = static_cast<Kind>(nb::cast<int>(getAttr(entry, n.kind)));
+    row.stats = getAttr(entry, n.decodingStats).ptr() == Py_True;
 
-    nb::object error = getattrOr(response, n.errorMsg, Py_None);
+    nb::object error = getAttrOr(response, n.errorMsg, Py_None);
     if (!error.is_none())
     {
         row.error = nb::cast<std::string>(nb::str(error));
         row.isFinal = true;
         return true;
     }
-    nb::object result = getattrOr(response, n.result, Py_None);
+    nb::object result = getAttrOr(response, n.result, Py_None);
     require(!result.is_none(), "a response without a result");
-    nb::object raw = getattrOr(result, n.privateResult, Py_None);
+    nb::object raw = getAttrOr(result, n.privateResult, Py_None);
     require(PyBytes_Check(raw.ptr()), "a result without its serialized form");
     row.data = PyBytes_AS_STRING(raw.ptr());
     row.size = static_cast<size_t>(PyBytes_GET_SIZE(raw.ptr()));
-    row.isFinal = isTrue(getattrOrThrow(result, n.isFinal));
+    row.isFinal = isTrue(getAttr(result, n.isFinal));
 
-    nb::object storage = getattrOrThrow(getattrOrThrow(result, n.privatePyResult), n.privateLogProbs);
+    nb::object storage = getAttr(getAttr(result, n.privatePyResult), n.privateLogProbs);
     if (!storage.is_none())
     {
         takeBeamLogprobs(storage, row);
@@ -1935,10 +2014,10 @@ bool takeRow(nb::handle response, size_t index, nb::handle results, int numLanes
     // With decoding_stats the speculative decoding counters go on every row once the request has
     // drafted; without it, once, when the sequence ends.
     bool const children = row.kind == Kind::kChildren;
-    bool const isFirst = !children && !repeat && getattrOrThrow(entry, n.first).ptr() == Py_True;
+    bool const isFirst = !children && !repeat && getAttr(entry, n.first).ptr() == Py_True;
     row.takesFirst = isFirst;
     bool const counters = isFirst || row.isFinal || children;
-    nb::object totals = getattrOr(result, n.specDecTotals, Py_None);
+    nb::object totals = getAttrOr(result, n.specDecTotals, Py_None);
     bool const spec = row.stats ? counters || !totals.is_none() : row.isFinal || children;
     if (spec)
     {
@@ -1946,26 +2025,19 @@ bool takeRow(nb::handle response, size_t index, nb::handle results, int numLanes
     }
     if (counters)
     {
-        uint32_t const cached = static_cast<uint32_t>(toInt(getattrOr(result, n.cachedTokens, n.zero)));
-        uint32_t const computed = static_cast<uint32_t>(toInt(getattrOr(result, n.ctxComputedTokens, n.zero)));
-        int32_t const firstBegin = static_cast<int32_t>(toInt(getattrOr(result, n.ctxFirstBegin, n.minusOne)));
-        uint32_t const chunks = static_cast<uint32_t>(toInt(getattrOr(result, n.ctxNumChunks, n.zero)));
+        PrefillCounters const c{.cachedTokens = static_cast<uint32_t>(toInt(getAttrOr(result, n.cachedTokens, n.zero))),
+            .ctxComputedTokens = static_cast<uint32_t>(toInt(getAttrOr(result, n.ctxComputedTokens, n.zero))),
+            .ctxFirstBegin = static_cast<int32_t>(toInt(getAttrOr(result, n.ctxFirstBegin, n.minusOne))),
+            .ctxNumChunks = static_cast<uint32_t>(toInt(getAttrOr(result, n.ctxNumChunks, n.zero)))};
         if (isFirst || children)
         {
-            auto& p = row.prompt.emplace();
-            p.set_cached_tokens(cached);
-            p.set_ctx_computed_tokens(computed);
-            p.set_ctx_first_begin(firstBegin);
-            p.set_ctx_num_chunks(chunks);
+            putCounters(c, row.prompt.emplace());
         }
         if (row.isFinal)
         {
             auto& f = row.final.emplace();
-            f.set_cached_tokens(cached);
-            f.set_ctx_computed_tokens(computed);
-            f.set_ctx_first_begin(firstBegin);
-            f.set_ctx_num_chunks(chunks);
-            nb::object breakdown = getattrOr(result, n.timeBreakdownMetrics, Py_None);
+            putCounters(c, f);
+            nb::object breakdown = getAttrOr(result, n.timeBreakdownMetrics, Py_None);
             if (!breakdown.is_none())
             {
                 takeBreakdown(breakdown, f.mutable_breakdown());
@@ -1982,7 +2054,7 @@ bool takeRow(nb::handle response, size_t index, nb::handle results, int numLanes
     }
     if (!repeat && (isFirst || children))
     {
-        nb::object context = getattrOrThrow(entry, n.frontendContext);
+        nb::object context = getAttr(entry, n.frontendContext);
         if (PyBytes_Check(context.ptr()))
         {
             row.frontendContext.emplace(PyBytes_AS_STRING(context.ptr()), PyBytes_GET_SIZE(context.ptr()));
@@ -2034,7 +2106,8 @@ ev1::RequestTiming toTiming(tle::RequestPerfMetrics const& m)
 }
 
 // Ends the row's request with an error instead of the response the wire cannot say: an error row,
-// which says only its error, whatever else the row read before. Runs without the GIL.
+// which says only its error, whatever else the row read before. Touches no Python object, so it
+// runs with or without the GIL.
 void failRow(Row& row, std::string const& what)
 {
     row.error = "cannot send the response: " + what;
@@ -2090,13 +2163,13 @@ void decodeRow(Row& row)
         auto const& c = *res.contextPhaseParams;
         ev1::Value h = row.kvExtra ? *row.kvExtra : ev1::Value();
         h.mutable_map();
-        addField(h, "ctx_request_id")->set_integer(static_cast<int64_t>(c.getReqId()));
-        auto* firstGen = addField(h, "first_gen_tokens")->mutable_list();
+        addField(h, kHandoffCtxRequestId)->set_integer(static_cast<int64_t>(c.getReqId()));
+        auto* firstGen = addField(h, kHandoffFirstGenTokens)->mutable_list();
         for (auto t : c.getFirstGenTokens())
         {
             firstGen->add_items()->set_integer(t);
         }
-        auto* draft = addField(h, "draft_tokens");
+        auto* draft = addField(h, kHandoffDraftTokens);
         if (auto const& tokens = c.getDraftTokens())
         {
             auto* list = draft->mutable_list();
@@ -2109,7 +2182,7 @@ void decodeRow(Row& row)
         {
             draft->set_none(true);
         }
-        auto* rank = addField(h, "ctx_dp_rank");
+        auto* rank = addField(h, kHandoffCtxDpRank);
         if (auto r = c.getCtxDpRank())
         {
             rank->set_integer(*r);
@@ -2118,7 +2191,7 @@ void decodeRow(Row& row)
         {
             rank->set_none(true);
         }
-        auto* endpoint = addField(h, "ctx_info_endpoint");
+        auto* endpoint = addField(h, kHandoffCtxInfoEndpoint);
         if (auto const& e = c.getDisaggInfoEndpoint())
         {
             endpoint->set_text(*e);
@@ -2127,7 +2200,7 @@ void decodeRow(Row& row)
         {
             endpoint->set_none(true);
         }
-        auto* state = addField(h, "opaque_state");
+        auto* state = addField(h, kHandoffOpaqueState);
         if (c.getState() != nullptr)
         {
             auto serialized = c.getSerializedState();
@@ -2289,10 +2362,7 @@ void appendRow(ev1::StepOutput& so, Row const& row, LaneColumns& cols)
             }
             else
             {
-                f->set_cached_tokens(row.prompt->cached_tokens());
-                f->set_ctx_computed_tokens(row.prompt->ctx_computed_tokens());
-                f->set_ctx_first_begin(row.prompt->ctx_first_begin());
-                f->set_ctx_num_chunks(row.prompt->ctx_num_chunks());
+                putCounters(countersOf(*row.prompt), *f);
             }
             if (!row.stats)
             {
@@ -2349,8 +2419,8 @@ void appendRow(ev1::StepOutput& so, Row const& row, LaneColumns& cols)
 // lane (empty when the lane has no row); buffers: per lane, the tensor bytes its message names
 // (TensorRef.buffer); rest: the unclaimed responses, those no RequestEntry waits for and those of a
 // request after its error row, in their order; finals: the client ids whose last row went out here;
-// aborts: the client ids of unfinished requests that ended with an error row because the wire
-// could not say a response of theirs.
+// aborts: the client ids of unfinished requests that ended with an error row because a response of
+// theirs could not be prepared or said.
 nb::tuple publish(
     nb::list responses, nb::dict results, int numLanes, bool byWorker, int frontendShift, nb::handle prepared)
 {
@@ -2369,8 +2439,14 @@ nb::tuple publish(
         {
             row.unclaimed = !takeRow(responses[i], i, results, numLanes, byWorker, frontendShift, prepared, seen, row);
         }
-        catch (RowError const& e)
+        catch (std::exception const& e)
         {
+            // RowError, or any other error reading the response; a nb::python_error holds the
+            // Python error it took, which ends with it here
+            if (!row.entry.is_valid())
+            {
+                throw; // the response did not get as far as naming its request
+            }
             failRow(row, e.what());
         }
     }
@@ -2391,7 +2467,15 @@ nb::tuple publish(
                 row.unclaimed = true; // after its request's error row
                 continue;
             }
-            decodeRow(row);
+            try
+            {
+                decodeRow(row);
+            }
+            catch (std::exception const& e)
+            {
+                // a Result this codec cannot read; decodeRow touches no Python object
+                failRow(row, e.what());
+            }
             if (row.error)
             {
                 ended.insert(row.handle);
@@ -2504,7 +2588,13 @@ void fill(nb::handle list, Py_ssize_t i, nb::object value)
 
 nb::float_ seconds(uint64_t ns)
 {
-    return nb::float_(static_cast<double>(ns) / 1e9);
+    return nb::float_(nsToSeconds(ns));
+}
+
+// StepRowExtras.counters: (cached_tokens, ctx_computed_tokens, ctx_first_begin, ctx_num_chunks).
+nb::tuple countersTuple(PrefillCounters const& c)
+{
+    return nb::make_tuple(c.cachedTokens, c.ctxComputedTokens, c.ctxFirstBegin, c.ctxNumChunks);
 }
 
 // tensorrt_llm.bindings.executor.RequestPerfMetrics, as the executor's Result gives it.
@@ -2701,16 +2791,21 @@ nb::list decodeRows(nb::bytes data, nb::list buffers, nb::dict results, nb::hand
             throw nb::python_error();
         }
     };
+    // token t's top-k candidates in columns, by rank
+    auto putTopk = [&](nb::handle dict, ev1::TokenLogprobs const& columns, int t)
+    {
+        uint32_t const b = columns.topk_offsets(t), e = columns.topk_offsets(t + 1);
+        for (uint32_t q = b; q < e; ++q)
+        {
+            put(dict, columns.topk_ids(q), columns.topk_logprobs(q), q - b + 1);
+        }
+    };
     // one token's logprobs: the chosen token first, then the top-k by rank, as the sampler builds it
     auto tokenLogprobs = [&](int j)
     {
         nb::object d = own(PyDict_New());
         put(d, so.tokens(j), lp.logprobs(j), lp.ranks(j));
-        uint32_t const b = lp.topk_offsets(j), e = lp.topk_offsets(j + 1);
-        for (uint32_t q = b; q < e; ++q)
-        {
-            put(d, lp.topk_ids(q), lp.topk_logprobs(q), q - b + 1);
-        }
+        putTopk(d, lp, j);
         return d;
     };
     // prompt logprobs, as the worker builds them: the top-k by rank, then the prompt token when it
@@ -2726,11 +2821,7 @@ nb::list decodeRows(nb::bytes data, nb::list buffers, nb::dict results, nb::hand
                 continue;
             }
             nb::object d = own(PyDict_New());
-            uint32_t const b = p.topk_offsets(t), e = p.topk_offsets(t + 1);
-            for (uint32_t q = b; q < e; ++q)
-            {
-                put(d, p.topk_ids(q), p.topk_logprobs(q), q - b + 1);
-            }
+            putTopk(d, p, t);
             int const listed = PyDict_Contains(d.ptr(), nb::int_(p.ids(t)).ptr());
             if (listed < 0)
             {
@@ -2790,7 +2881,7 @@ nb::list decodeRows(nb::bytes data, nb::list buffers, nb::dict results, nb::hand
                 {
                     throw nb::python_error();
                 }
-                sampling = gen == nullptr ? nb::none() : getattrOrThrow(gen, n.samplingParams);
+                sampling = gen == nullptr ? nb::none() : getAttr(gen, n.samplingParams);
             }
             return sampling;
         };
@@ -2798,7 +2889,7 @@ nb::list decodeRows(nb::bytes data, nb::list buffers, nb::dict results, nb::hand
         // the rows of this response: a beam search response has one per beam
         int end = i + 1;
         bool const multi = extra != nullptr && extra->has_request_done();
-        if (multi && !samplingParams().is_none() && isTrue(getattrOrThrow(samplingParams(), n.useBeamSearch)))
+        if (multi && !samplingParams().is_none() && isTrue(getAttr(samplingParams(), n.useBeamSearch)))
         {
             while (end < rowCount && so.handles(end) == handle
                 && (extras[end] == nullptr || !extras[end]->has_request_done()))
@@ -2813,8 +2904,8 @@ nb::list decodeRows(nb::bytes data, nb::list buffers, nb::dict results, nb::hand
         // a NaN cumulative logprob: a row without logprobs (its request ended before its first token)
         if (columnLogprobs && !std::isnan(so.cum_logprobs(i)) && !samplingParams().is_none())
         {
-            wantLogprobs = !getattrOrThrow(samplingParams(), n.logprobs).is_none();
-            valuesOnly = wantLogprobs && isTrue(getattrOrThrow(samplingParams(), n.logprobsSimpleFormat));
+            wantLogprobs = !getAttr(samplingParams(), n.logprobs).is_none();
+            valuesOnly = wantLogprobs && isTrue(getAttr(samplingParams(), n.logprobsSimpleFormat));
         }
 
         nb::object const tokens = own(PyList_New(beams));
@@ -2884,15 +2975,11 @@ nb::list decodeRows(nb::bytes data, nb::list buffers, nb::dict results, nb::hand
         nb::object counters = nb::none();
         if (extra->has_final_info())
         {
-            auto const& f = extra->final_info();
-            counters
-                = nb::make_tuple(f.cached_tokens(), f.ctx_computed_tokens(), f.ctx_first_begin(), f.ctx_num_chunks());
+            counters = countersTuple(countersOf(extra->final_info()));
         }
         else if (extra->has_prompt_info())
         {
-            auto const& p = extra->prompt_info();
-            counters
-                = nb::make_tuple(p.cached_tokens(), p.ctx_computed_tokens(), p.ctx_first_begin(), p.ctx_num_chunks());
+            counters = countersTuple(countersOf(extra->prompt_info()));
         }
         setAttr(res, n.counters, counters);
         ev1::SpecDecodeStats const* specStats = extra->has_spec() ? &extra->spec()
@@ -2921,7 +3008,7 @@ nb::list decodeRows(nb::bytes data, nb::list buffers, nb::dict results, nb::hand
             if (extra->has_prompt_info() && extra->prompt_info().has_prompt_logprobs() && !samplingParams().is_none())
             {
                 prompt = promptLogprobs(extra->prompt_info().prompt_logprobs(),
-                    isTrue(getattrOrThrow(samplingParams(), n.promptLogprobsSimpleFormat)));
+                    isTrue(getAttr(samplingParams(), n.promptLogprobsSimpleFormat)));
             }
             setAttr(res, n.promptLogprobs, prompt);
             nb::dict tensors;
@@ -2968,7 +3055,12 @@ nb::list decodeRows(nb::bytes data, nb::list buffers, nb::dict results, nb::hand
 nb::list frontendContexts(nb::bytes data)
 {
     ev1::StepOutput so;
-    parseStepOutput(data.c_str(), data.size(), ev1::FinishReason_ARRAYSIZE, so);
+    {
+        char const* p = data.c_str();
+        size_t const size = data.size();
+        nb::gil_scoped_release nogil;
+        parseStepOutput(p, size, ev1::FinishReason_ARRAYSIZE, so);
+    }
     nb::list out;
     for (auto const& e : so.extras())
     {

@@ -281,6 +281,23 @@ REFUSAL_CASES = {
     "prompt_longer_than_max_seq_len": dict(max_seq_len=8),
     "no_max_tokens_nor_max_seq_len": dict(sampling=dict(max_tokens=None), max_seq_len=None),
     "decoder_prefix_takes_every_token": dict(sampling=dict(max_tokens=1), change=_encoder_decoder),
+    "no_transceiver": dict(
+        change=_set(
+            disaggregated_params=DisaggregatedParams(
+                request_type="context_only", disagg_request_id=3
+            )
+        ),
+    ),
+    "ctx_usage_without_counts": dict(
+        change=_set(
+            disaggregated_params=DisaggregatedParams(
+                request_type="generation_only",
+                ctx_request_id=1,
+                ctx_usage={"prompt_tokens": 5, "prompt_tokens_details": {"cached_tokens": None}},
+            )
+        ),
+        kv_cache_transceiver=True,
+    ),
     "prompt_adapter": dict(
         change=_set(prompt_adapter_request=types.SimpleNamespace(adapter_id=1)),
         kv_cache_transceiver=True,

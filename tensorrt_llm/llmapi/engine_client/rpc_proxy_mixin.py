@@ -24,12 +24,9 @@ from ...executor import wire
 from ...executor.request import GenerationRequest
 from ...executor.rpc import RPCClient
 from ...executor.rpc.rpc_common import get_unique_ipc_addr
-from ...executor.utils import ErrorResponse, RequestError
 from ...logger import logger
 from ..tracer import global_tracer
-from ..utils import _SyncQueue
 from . import proto_wire
-from .postproc_worker import PostprocWorker
 from .result import GenerationResult
 
 
@@ -98,10 +95,7 @@ class RpcExecutorMixin:
         atexit.register(self.shutdown)
 
     def submit(self, request: GenerationRequest) -> GenerationResult:
-        if request.prompt_adapter_request is not None:
-            raise RequestError("Prompt adapters are not supported by the PyTorch executor.")
         request.set_id(self._get_next_client_id())
-        logprob_params = self._get_logprob_params(request)
 
         # Register the result BEFORE the fire-and-forget send. The response
         # loop runs on another thread and drops responses whose client_id is
@@ -114,7 +108,6 @@ class RpcExecutorMixin:
             background_error_handler=self._handle_background_error,
             executor=self,
             disaggregated_params=request.disaggregated_params,
-            logprob_params=logprob_params,
         )
         self._results[request.id] = result
 
@@ -122,7 +115,8 @@ class RpcExecutorMixin:
         try:
             with nvtx_range_debug("RPCExecutor.submit", color="green", category="Proxy"):
                 frame = proto_wire.encode(request, self.postproc_config.enabled)
-                self.rpc_client.submit_frame(frame).remote(need_response=False)
+                if not proto_wire.refuse(frame, self._results):
+                    self.rpc_client.submit_frame(frame).remote(need_response=False)
         except Exception:
             # The request never reached the worker: drop the registration so
             # the id does not linger in _results.
@@ -131,55 +125,22 @@ class RpcExecutorMixin:
 
         return result
 
-    def handle_responses(self, responses: list[GenerationResult]) -> bool:
-        async_queues = []
-        event_loop = None
-
-        def process_res(res: list):
-            for r in res:
-                if isinstance(r, wire.StepFrame):
-                    process_res(proto_wire.decode(r, self._results))
-                    continue
-                client_id = r.client_id
-                nonlocal event_loop
-                nonlocal async_queues
-
-                if client_id not in self._results:
-                    logger.warning(f"Received response for unknown client_id: {client_id}")
-                    proto_wire.release_undelivered(r)
-                    continue
-
-                queue = self._results[client_id].queue
-                if isinstance(queue, _SyncQueue):
-                    queue.put_nowait(r)
-                    async_queues.append(queue)
-                    # all the loops are identical
-                    event_loop = event_loop or queue.loop
-                else:
-                    queue.put(r)
-
-                # PostprocWorker.Output records arrive on the same stream when
-                # postprocess parallelism is enabled (worker-side pool); they
-                # carry their own is_final, mirroring the classic proxy's
-                # dispatch_result_task handling.
-                if (
-                    (isinstance(r, proto_wire.StepRow) and r.result.is_final)
-                    or isinstance(r, ErrorResponse)
-                    or (isinstance(r, PostprocWorker.Output) and r.is_final)
-                ):
-                    self._results.pop(client_id, None)
-
+    def handle_responses(self, responses: list) -> None:
+        """Hand the RPC response stream's rows, errors and postprocess outputs to their results."""
         # Handle the case where responses might not be a list of lists
         if responses and not isinstance(responses[0], list):
             # If responses is a flat list, wrap it
             responses = [responses]
 
+        rows = []
         for res in responses:
             global_tracer().log_instant("RPC.get")
-            process_res(res)
-
-        if async_queues:
-            _SyncQueue.notify_many(event_loop, async_queues)
+            for r in res:
+                if isinstance(r, wire.StepFrame):
+                    rows.extend(proto_wire.decode(r, self._results))
+                else:
+                    rows.append(r)
+        proto_wire.deliver(rows, self._results)
 
     async def _generic_fetch_loop_async(
         self, fetch_method_name: str, handler_method: Callable, method_name: str

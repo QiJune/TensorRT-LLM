@@ -886,9 +886,10 @@ class LlmResult:
 
     def __setstate__(self, state):
         # Unpickling looks __setstate__ up on every LlmResult it rebuilds (each
-        # response on the RPC / IPC path). Without this definition the lookup
-        # falls into __getattr__ above, which raises AttributeError on the
-        # half-built object after a Python frame and a failed delegation.
+        # response the executor hands a Ray result wait queue). Without this
+        # definition the lookup falls into __getattr__ above, which raises
+        # AttributeError on the half-built object after a Python frame and a
+        # failed delegation.
         self.__dict__.update(state)
 
     def deserialize(self):
@@ -911,17 +912,6 @@ class LlmResponse:
 
     def has_error(self):
         return self.error_msg is not None
-
-    def clear_context_logits(self):
-        """Clear context logits from the response result.
-
-        This is used to drop context logits after prompt_logprobs have been computed
-        when the user didn't explicitly request them.
-        """
-        if self.result and hasattr(self.result, '_py_result'):
-            py_result = self.result._py_result
-            if hasattr(py_result, '_context_logits'):
-                py_result._context_logits = None
 
 
 class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):

@@ -98,7 +98,6 @@ class FakeRank0:
 
     submit = BaseWorker.submit
     return_queue = BaseWorker.return_queue
-    _get_logprob_params = BaseWorker._get_logprob_params
     _has_background_error = BaseWorker._has_background_error
     _create_error_response = BaseWorker._create_error_response
     _load_lora_adapter = BaseWorker._load_lora_adapter

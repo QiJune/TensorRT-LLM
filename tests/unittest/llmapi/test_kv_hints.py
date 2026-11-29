@@ -384,6 +384,7 @@ def test_proxy_batching_preserves_hint_snapshots() -> None:
     proxy = GenerationExecutorProxy.__new__(GenerationExecutorProxy)
     proxy.workers_started = False
     proxy.postproc_config = PostprocWorkerConfig()
+    proxy._results = {}
     proxy._request_sender = sender
     try:
         proxy._send_request(request)

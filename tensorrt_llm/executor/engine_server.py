@@ -7,9 +7,8 @@
 response the wire cannot say ends its request with an error.
 """
 
-import functools
 import struct
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import TYPE_CHECKING, Optional
 
 import torch
 
@@ -42,7 +41,6 @@ from .wire import (
 if TYPE_CHECKING:
     from .._torch.pyexecutor.llm_request import LlmResponse, LlmResult
     from .base_worker import BaseWorker
-    from .utils import ErrorResponse
 
 # the extras of a request whose rows rank 0 prepares in Python
 _OUTPUTS_EXTRAS = frozenset(
@@ -54,8 +52,10 @@ _OUTPUT_GROUPS = ("additional_context_outputs", "additional_generation_outputs")
 
 _NO_DEFAULT_MAX_TOKENS = "`default_max_tokens` cannot be deduced"
 
-# a warning or an error, worded from an ingress() status' two values
-_Message = Optional[Callable[[int, int], str]]
+_NO_TRANSCEIVER = (
+    "kv_cache_transceiver is disabled, please set 'cache_transceiver_config: "
+    "backend:<backend_type>` in config file for disaggregated serving"
+)
 
 
 class _Unsendable(ValueError):
@@ -134,37 +134,31 @@ class OutputsEntry(RequestEntry):
         self.ctx_usage_sent = ctx_usage_sent
 
 
-@functools.cache
-def _max_tokens_messages() -> dict[int, tuple[_Message, _Message]]:
-    """``ingress``'s statuses: the warning and the error ``_deduce_max_tokens`` gives for each."""
+def _max_tokens_messages(status: int, asked: int, limit: int) -> tuple:
+    """The (warning, error) ``_deduce_max_tokens`` gives for ``ingress``'s ``status``; None: none."""
     from .utils import context_length_exceeded_message
 
     n = native()
-    return {
-        n.STATUS_WARN_NO_MAX_SEQ_LEN: (lambda asked, limit: _NO_DEFAULT_MAX_TOKENS, None),
-        n.STATUS_WARN_TRUNCATED: (
-            lambda asked, limit: (
-                f"User-specified `max_tokens` ({asked}) is greater than deduced "
-                f"`default_max_tokens` ({limit}), using default_max_tokens instead."
-            ),
+    if status == n.STATUS_WARN_NO_MAX_SEQ_LEN:
+        return _NO_DEFAULT_MAX_TOKENS, None
+    if status == n.STATUS_WARN_TRUNCATED:
+        return (
+            f"User-specified `max_tokens` ({asked}) is greater than deduced "
+            f"`default_max_tokens` ({limit}), using default_max_tokens instead.",
             None,
-        ),
-        n.STATUS_ERR_NEED_MAX_TOKENS: (
-            lambda asked, limit: _NO_DEFAULT_MAX_TOKENS,
-            lambda asked,
-            limit: "`max_tokens` must be set when `default_max_tokens` cannot be deduced",
-        ),
-        n.STATUS_ERR_CONTEXT_EXCEEDED: (
-            None,
-            lambda asked, limit: context_length_exceeded_message(
-                max_context_length=limit, num_prompt_tokens=asked
-            ),
-        ),
-        n.STATUS_ERR_MAX_TOKENS: (
-            None,
-            lambda asked, limit: f"`max_tokens` ({asked}) must be greater than 0",
-        ),
-    }
+        )
+    if status == n.STATUS_ERR_NEED_MAX_TOKENS:
+        return (
+            _NO_DEFAULT_MAX_TOKENS,
+            "`max_tokens` must be set when `default_max_tokens` cannot be deduced",
+        )
+    if status == n.STATUS_ERR_CONTEXT_EXCEEDED:
+        return None, context_length_exceeded_message(
+            max_context_length=limit, num_prompt_tokens=asked
+        )
+    if status == n.STATUS_ERR_MAX_TOKENS:
+        return None, f"`max_tokens` ({asked}) must be greater than 0"
+    return None, None
 
 
 def _is_float32(value) -> bool:
@@ -308,9 +302,10 @@ def _prepare_handoffs(entry: OutputsEntry, result, starts: bool, out: dict) -> N
         kv["first_gen_log_probs"] = encode_first_gen_logprobs(first_gen)
     if kv:
         out["kv_export"] = kv
+    # by DisaggregatedParams' names, which the decode part imports them under
     encoder = {}
     if (handles := result.mm_embedding_handles) is not None:
-        encoder["mm_embedding_handles"] = handles
+        encoder["multimodal_embedding_handles"] = handles
     if (ids := result.mrope_position_ids_handle) is not None:
         encoder["mrope_position_ids_handle"] = ids
         encoder["mrope_position_deltas_handle"] = result.mrope_position_deltas_handle
@@ -354,7 +349,7 @@ def _prepare_row(
             groups.append(group)
             for name, tensor in outputs.items():
                 tensors[f"{group}/{name}"] = ref(tensor)
-        out["groups"] = groups
+        out["output_groups"] = groups
     if any(ref is None for ref in tensors.values()):
         raise _Unsendable("a tensor of a dtype engine.proto has no name for")
     if entry.handoffs:
@@ -362,22 +357,6 @@ def _prepare_row(
     if tensors:
         out["tensors"] = tensors
     return out or None
-
-
-def _refuse_request(
-    worker: "BaseWorker", response: "LlmResponse", error: Exception | str
-) -> "ErrorResponse":
-    """Answer ``response``'s request with ``error``, failing only this request.
-
-    The engine stops generating for the client, which has been answered;
-    ``drop_refused_response`` drops what it still emits.
-    """
-    from .utils import ErrorResponse
-
-    if not response.result.is_final:
-        worker._refused_client_ids.add(response.client_id)
-        worker.abort_request(response.client_id)
-    return ErrorResponse(response.client_id, str(error), response.request_id)
 
 
 def drop_refused_response(worker: "BaseWorker", response: "LlmResponse") -> bool:
@@ -402,7 +381,7 @@ def _prepare(
     """What Python computes for the rows of ``prepared_client_ids``' requests, by response.
 
     See ``_prepare_row``. A response whose prompt logprobs cannot be computed, or that the wire
-    cannot say, is replaced by its error, and its request aborted.
+    cannot say, gets ``{"error": ...}``, which ``native().publish`` ends its request with.
 
     A streaming request computes its prompt logprobs once; the sequences of an n > 1 request
     that start later repeat them, scored against the first token of the sequence that computed
@@ -426,11 +405,8 @@ def _prepare(
         seen.add(client_id)
         try:
             prepared[i] = _prepare_row(entry, response, starts, ref)
-        except IncompleteContextLogitsError as error:
-            responses[i] = _refuse_request(worker, response, error)
-            continue
-        except _Unsendable as error:
-            responses[i] = _refuse_request(worker, response, f"cannot send the response: {error}")
+        except (IncompleteContextLogitsError, _Unsendable) as error:
+            prepared[i] = {"error": str(error)}
             continue
         if result.is_final:
             entry.logprob_params = None
@@ -523,7 +499,6 @@ def _entry(kind: int, decoding_stats: bool, request, inputs, extra: Optional[dic
     if inputs.prompt_logprobs is not None:
         logprob_params = LogprobParams(
             prompt_logprobs=inputs.prompt_logprobs,
-            drop_context_logits=not inputs.context_logits_explicit,
             prompt_logprobs_simple_format=inputs.prompt_logprobs_simple_format,
         )
     return OutputsEntry(
@@ -571,15 +546,12 @@ def submit(
         for client_id in frame.client_ids:
             reject(client_id, RequestError(frame.refusal))
         return None
-    cp_size = 1
-    if hasattr(worker, "mapping") and worker.mapping.cp_size is not None:
-        cp_size = worker.mapping.cp_size
     try:
         requests = native().ingress(
             frame.data,
             frame.objects or [],
-            getattr(worker, "max_seq_len", None),
-            cp_size,
+            worker.max_seq_len,
+            worker.mapping.cp_size or 1,
             worker.engine.is_generation_model,
         )
     except (RuntimeError, TypeError, ValueError) as e:  # a frame rank 0 cannot read
@@ -600,6 +572,23 @@ def submit(
         kind,
         decoding_stats,
     ) in requests:
+        warning, error = _max_tokens_messages(status, asked, limit)
+        if warning is not None:
+            logger.warning(warning)
+        if error is not None:
+            reject(client_id, RequestError(error))
+            continue
+        if request is None:
+            reject(client_id, RequestError(extra["error"]))
+            continue
+        if (
+            extra is not None
+            and "disagg" in extra
+            and worker.engine.kv_cache_transceiver is None
+            and DISAGG_PHASES[extra["disagg"][0]] != "context_and_generation"
+        ):
+            reject(client_id, RequestError(_NO_TRANSCEIVER))
+            continue
         lora = None
         if extra is not None and "lora" in extra:
             try:
@@ -607,23 +596,6 @@ def submit(
             except RequestError as e:
                 reject(client_id, e)
                 continue
-        if extra is not None and "disagg" in extra:
-            assert (
-                worker.engine.kv_cache_transceiver is not None
-                or DISAGG_PHASES[extra["disagg"][0]] == "context_and_generation"
-            ), (
-                "kv_cache_transceiver is disabled, please set 'cache_transceiver_config: "
-                "backend:<backend_type>` in config file for disaggregated serving"
-            )
-        warning, error = _max_tokens_messages().get(status, (None, None))
-        if warning is not None:
-            logger.warning(warning(asked, limit))
-        if error is not None:
-            reject(client_id, RequestError(error(asked, limit)))
-            continue
-        if request is None:
-            reject(client_id, RequestError(extra["error"]))
-            continue
         # any failure from here on is this request's error
         try:
             inputs = PythonRequestInputs(
@@ -668,6 +640,7 @@ def _publish(
     """
     from .utils import FRONTEND_ID_SHIFT
 
+    # the requests whose rows Python prepares: without any, no response needs a look in Python
     prepared_client_ids = worker._prepared_client_ids
     if prepared_client_ids:
         # requests that ended without a row of theirs going out
@@ -679,7 +652,7 @@ def _publish(
         responses, worker._results, lanes, postprocess, FRONTEND_ID_SHIFT, prepared
     )
     for client_id in aborts:
-        # a response the wire could not say ended the request with an error row
+        # a response that could not be prepared or said ended the request with an error row
         worker._refused_client_ids.add(client_id)
         worker.abort_request(client_id)
     for client_id in finals:

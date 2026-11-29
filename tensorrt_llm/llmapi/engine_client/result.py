@@ -30,12 +30,13 @@ from ...metrics.perf import (FINISH_REASON_LABEL, PerfMetricsCollector,
                              PerfMetricsRecord)
 from ...metrics.perf_utils import \
     process_req_perf_metrics as _process_req_perf_metrics
-from ...sampling_params import LogprobParams, SamplingParams
+from ...sampling_params import SamplingParams
 from .. import tracing
 from ..tracer import global_tracer
 from ..utils import AsyncQueue, print_traceback_on_error
 from .postprocessor_hook import PostProcessorHook, apply_post_processor_hook
-from .proto_wire import StepRow, StepRowOutputs, StepRowResult, take_outputs
+from .proto_wire import (StepRow, StepRowOutputs, StepRowResult, is_error,
+                         take_outputs)
 
 if TYPE_CHECKING:
     from ...executor.request import GenerationRequest, PostprocParams
@@ -316,17 +317,17 @@ class GenerationResultBase:
         spec_dec.acceptance_rate = accepted / drafted
         perf_metrics.speculative_decoding = spec_dec
 
-    def _handle_sequence(self, finish_reasons, response_tensors: StepRowResult,
+    def _handle_sequence(self, response_tensors: StepRowResult,
                          sequence_index: int,
                          logprobs_result: Optional[LogProbsResult],
                          req_perf_metrics_dict: Optional[dict[str, float]], *,
-                         output_token_ids, request_perf_metrics):
+                         output_token_ids):
         """Handle a single sequence of a row.
 
         ``output_token_ids`` are the row's, with the prompt first when the
-        outputs start with it; ``request_perf_metrics`` is the row's, read once
-        for all the beams.
+        outputs start with it.
         """
+        finish_reasons = response_tensors.finish_reasons
         seq_idx = sequence_index
         src_idx = sequence_index if self.sampling_params.use_beam_search else 0
 
@@ -437,7 +438,8 @@ class GenerationResultBase:
                 src_idx] == tllm.FinishReason.CANCELLED:
             output.finish_reason = 'cancelled'
 
-        if request_perf_metrics is not None:
+        if (request_perf_metrics :=
+                response_tensors.request_perf_metrics) is not None:
             output.request_perf_metrics = request_perf_metrics
             self._maybe_fill_spec_dec_perf_metrics(output.request_perf_metrics)
 
@@ -582,21 +584,23 @@ class GenerationResultBase:
             params.first_gen_logits = first_gen_logits
 
     def _take_encoder_handles(
-            self, mm_embedding_handles: Optional[list],
-            mrope_position_ids_handle: Optional[dict],
-            mrope_position_deltas_handle: Optional[dict]) -> None:
+            self,
+            multimodal_embedding_handles: Optional[list] = None,
+            mrope_position_ids_handle: Optional[dict] = None,
+            mrope_position_deltas_handle: Optional[dict] = None) -> None:
         """Keep the embedding and mRoPE handles an encoder part hands over.
 
         The mRoPE handles go with the embedding handles, or alone for a
         prefill-only EPD request, whose embeddings the encode phase computed.
         """
-        if mm_embedding_handles is not None:
+        if multimodal_embedding_handles is not None:
             if self._disaggregated_params is not None:
-                self._disaggregated_params.multimodal_embedding_handles = mm_embedding_handles
+                self._disaggregated_params.multimodal_embedding_handles = (
+                    multimodal_embedding_handles)
                 self._disaggregated_params.multimodal_hashes = self._multimodal_hashes
             else:
                 self._disaggregated_params = DisaggregatedParams(
-                    multimodal_embedding_handles=mm_embedding_handles,
+                    multimodal_embedding_handles=multimodal_embedding_handles,
                     multimodal_hashes=self._multimodal_hashes)
         if (mrope_position_ids_handle is not None
                 and self._disaggregated_params is not None):
@@ -647,20 +651,18 @@ class GenerationResultBase:
         if (not self.sampling_params.exclude_input_from_output
                 and not getattr(self, "_streaming", False)):
             # rows carry new tokens only; these outputs start with the prompt
-            prompt = self._generation_request.prompt_token_ids
+            prompt = self.prompt_token_ids
             output_token_ids = [prompt + ids for ids in output_token_ids]
         if self.sampling_params.use_beam_search:
             sequences = range(len(output_token_ids))
         else:
             sequences = (row.sequence_index, )
         for sequence in sequences:
-            self._handle_sequence(row.finish_reasons,
-                                  row,
+            self._handle_sequence(row,
                                   sequence,
                                   logprobs_result,
                                   stats,
-                                  output_token_ids=output_token_ids,
-                                  request_perf_metrics=perf)
+                                  output_token_ids=output_token_ids)
         if kv is not None:
             handed = kv.get("first_gen_log_probs")
             if handed is not None:
@@ -669,10 +671,7 @@ class GenerationResultBase:
         if row.context_logits is not None:
             self._context_logits = row.context_logits
         if (encoder := row.encoder_export) is not None:
-            self._take_encoder_handles(
-                encoder.get("mm_embedding_handles"),
-                encoder.get("mrope_position_ids_handle"),
-                encoder.get("mrope_position_deltas_handle"))
+            self._take_encoder_handles(**encoder)
         if self._background_error_handler and (
                 handler := self._background_error_handler()):
             handler()
@@ -688,15 +687,14 @@ class GenerationResultBase:
         Args:
             response: A row of the executor's wire, or a postprocessing result, for this request.
         """
-        if isinstance(response, StepRow):
-            if response.error_msg is not None:
-                self._error_msg = response.error_msg
-                self._done = True
-                if self._background_error_handler is not None and (
-                        handler := self._background_error_handler()):
-                    handler(response.error_msg)
-            else:
-                self._handle_step_row(response.result)
+        if is_error(response):
+            self._error_msg = response.error_msg
+            self._done = True
+            if self._background_error_handler is not None and (
+                    handler := self._background_error_handler()):
+                handler(response.error_msg)
+        elif isinstance(response, StepRow):
+            self._handle_step_row(response.result)
         elif isinstance(response, PostprocWorker.Output):
             self._done = response.is_final
             self.decoding_iter = response.decoding_iter
@@ -726,10 +724,11 @@ class GenerationResultBase:
 
             if response.metrics:
                 self.metrics_dict.update(response.metrics)
-                # The postprocess worker's record carries no prompt, so it cannot
-                # count prompt tokens. It reports cached tokens only for a
-                # request's finished first candidate, which is where
-                # `record_stats` counts the prompt too.
+                # A postprocess worker's record has the prompt only when its
+                # outputs start with it, so it may not count prompt tokens. It
+                # reports cached tokens only for a request's finished first
+                # candidate, which is where `record_stats` counts the prompt
+                # too.
                 prompt_token_ids = getattr(self, "prompt_token_ids", None)
                 if (MetricNames.PROMPT_CACHE_CACHED_TOKENS in response.metrics
                         and MetricNames.PROMPT_TOKENS not in self.metrics_dict
@@ -754,12 +753,6 @@ class GenerationResultBase:
             if response.should_abort and not self._aborted:
                 self.abort()
 
-        elif isinstance(response, ErrorResponse):
-            self._error_msg = response.error_msg
-            self._done = True
-            if self._background_error_handler is not None and (
-                    handler := self._background_error_handler()):
-                handler(response.error_msg)
         else:
             raise ValueError(f"Unknown response type: {response}")
 
@@ -1151,7 +1144,6 @@ class GenerationResult(GenerationResultBase):
         background_error_handler: Optional[Callable] = None,
         executor: Optional["GenerationExecutor"] = None,
         disaggregated_params: Optional[DisaggregatedParams] = None,
-        logprob_params: Optional[LogprobParams] = None,
     ) -> None:
         super().__init__(
             generation_request.id,
@@ -1162,8 +1154,6 @@ class GenerationResult(GenerationResultBase):
         self._generation_request = generation_request
         self._streaming = generation_request.streaming
         self._disaggregated_params = disaggregated_params
-        # minimal sampling params needed for logprob calculation
-        self._logprob_params = logprob_params
         self.trace_headers = generation_request.trace_headers
 
         # for aborting the request
@@ -1195,12 +1185,6 @@ class GenerationResult(GenerationResultBase):
     @property
     def finished(self) -> bool:
         return self._done
-
-    def clear_logprob_params(self) -> None:
-        # Remove temporary attribute used in executor
-        # for a cleaner external-facing output.
-        if hasattr(self, "_logprob_params"):
-            del self._logprob_params
 
     def _result_step(self, timeout: Optional[float] = None):
         # Honor `timeout`: a bounded `queue.get()` lets the caller regain control if the executor

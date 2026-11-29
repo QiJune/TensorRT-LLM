@@ -84,8 +84,8 @@ class SubmitFrame:
     """A ``SubmitBatch`` from a frontend to rank 0.
 
     ``client_ids`` are its requests'; ``objects`` the Python objects its messages refer to
-    (Value.object), which travel pickled beside them; ``refusal`` the error rank 0 refuses the
-    requests with instead.
+    (Value.object), which travel pickled beside them; ``refusal`` the error its requests end with
+    instead: the frontend's on sight, or rank 0's for a frame it cannot read.
     """
 
     __slots__ = ("data", "client_ids", "objects", "refusal")
@@ -202,10 +202,8 @@ def encode_prefill_usage(usage) -> Optional[tuple]:
     if not isinstance(usage, dict):
         return None
     details = usage.get("prompt_tokens_details") or {}
-    prompt, cached = (
-        usage.get("prompt_tokens", 0),
-        (details.get("cached_tokens", 0) if isinstance(details, dict) else None),
-    )
+    prompt = usage.get("prompt_tokens", 0)
+    cached = details.get("cached_tokens", 0) if isinstance(details, dict) else None
     if type(prompt) is not int or type(cached) is not int:
         return None
     return prompt, cached
@@ -270,7 +268,7 @@ def encode_disagg(params: DisaggregatedParams) -> tuple:
         params.disagg_request_id,
         params.orig_elapsed_s,
         kv or None,
-        None if params.ctx_usage is None else encode_prefill_usage(params.ctx_usage),
+        encode_prefill_usage(params.ctx_usage),
         encoder or None,
     )
 
